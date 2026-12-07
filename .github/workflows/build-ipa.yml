@@ -8,6 +8,8 @@ on:
       - 'SegmentPlayer/**'
       - 'SegmentPlayer.xcodeproj/**'
       - 'Tests/**'
+      - 'Podfile'
+      - 'Podfile.lock'
       - '.github/workflows/build-ipa.yml'
 
 permissions:
@@ -16,55 +18,85 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 45
+    env:
+      VERSION: 2.0.0
     steps:
       - uses: actions/checkout@v4
-      - name: Show Xcode version
+      - name: Show build tools
         run: |
           xcodebuild -version
-          xcodebuild -showsdks
+          swift --version
+          pod --version
       - name: Run core logic tests
         run: |
           set -euo pipefail
-          swiftc SegmentPlayer/Models.swift SegmentPlayer/Subtitles.swift Tests/main.swift -o "$RUNNER_TEMP/segment-tests"
-          "$RUNNER_TEMP/segment-tests"
+          bash Tests/run.sh
+      - name: Install pinned VLC dependency
+        run: |
+          set -euo pipefail
+          pod install --repo-update | tee "$RUNNER_TEMP/pod-install.log"
+      - name: Resolve Swift packages
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -workspace SegmentPlayer.xcworkspace \
+            -scheme SegmentPlayer \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SegmentPackages" \
+            | tee "$RUNNER_TEMP/packages.log"
       - name: Build for iPhone and iPad without signing
         run: |
           set -euo pipefail
           xcodebuild \
-            -project SegmentPlayer.xcodeproj \
+            -workspace SegmentPlayer.xcworkspace \
             -scheme SegmentPlayer \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SegmentPackages" \
             -derivedDataPath "$RUNNER_TEMP/SegmentBuild" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
+            ONLY_ACTIVE_ARCH=NO \
             build | tee "$RUNNER_TEMP/xcodebuild.log"
       - name: Package IPA
         run: |
           set -euo pipefail
           APP="$RUNNER_TEMP/SegmentBuild/Build/Products/Release-iphoneos/SegmentPlayer.app"
           test -f "$APP/SegmentPlayer"
+          /usr/bin/lipo -verify_arch arm64 "$APP/SegmentPlayer"
+          /usr/libexec/PlistBuddy -c 'Print MinimumOSVersion' "$APP/Info.plist"
+          /usr/bin/otool -L "$APP/SegmentPlayer"
+          # Ensure every direct @rpath framework or dylib actually exists in the bundle.
+          while IFS= read -r dependency; do
+            relative="${dependency#@rpath/}"
+            if [[ "$relative" == libswift* ]]; then continue; fi
+            test -f "$APP/Frameworks/$relative" || { echo "Missing runtime dependency: $dependency"; exit 1; }
+          done < <(/usr/bin/otool -L "$APP/SegmentPlayer" | awk '$1 ~ /^@rpath\// {print $1}')
           mkdir -p "$RUNNER_TEMP/ipa/Payload" dist
           ditto "$APP" "$RUNNER_TEMP/ipa/Payload/SegmentPlayer.app"
-          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/ipa/Payload" "$PWD/dist/SegmentPlayer-unsigned.ipa"
-          unzip -t dist/SegmentPlayer-unsigned.ipa
-          shasum -a 256 dist/SegmentPlayer-unsigned.ipa > dist/SegmentPlayer-unsigned.ipa.sha256
+          IPA="SegmentPlayer-${VERSION}-unsigned.ipa"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/ipa/Payload" "$PWD/dist/$IPA"
+          unzip -t "dist/$IPA"
+          (cd dist && shasum -a 256 "$IPA" > "$IPA.sha256")
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: SegmentPlayer-unsigned-IPA
+          name: SegmentPlayer-${{ env.VERSION }}-unsigned-IPA
           path: dist/*
           if-no-files-found: error
           retention-days: 14
-      - name: Upload compiler log on failure
+      - name: Upload build logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: Xcode-build-log
-          path: ${{ runner.temp }}/xcodebuild.log
+          name: SegmentPlayer-build-logs
+          path: |
+            ${{ runner.temp }}/pod-install.log
+            ${{ runner.temp }}/packages.log
+            ${{ runner.temp }}/xcodebuild.log
           if-no-files-found: ignore
           retention-days: 7

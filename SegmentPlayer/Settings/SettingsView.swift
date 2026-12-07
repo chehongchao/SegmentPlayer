@@ -1,0 +1,72 @@
+import SwiftUI
+
+struct SettingsView: View {
+    let app: AppState
+    private var store: ConfigStore { app.store }
+    @State private var cacheCleared = false
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("播放") {
+                    Picker("默认屏幕方向", selection: Binding(get: { store.config.settings.orientation }, set: { value in
+                        store.update { $0.settings.orientation = value }
+                    })) {
+                        ForEach(PlayerOrientation.allCases) { Text($0.title).tag($0) }
+                    }
+                    Picker("默认画面比例", selection: Binding(get: { store.config.settings.aspect }, set: { value in
+                        store.update { $0.settings.aspect = value }
+                    })) {
+                        ForEach(VideoAspect.allCases) { Text($0.title).tag($0) }
+                    }
+                    Picker("默认播放速度", selection: Binding(get: { store.config.settings.playbackSpeed }, set: { value in
+                        store.update { $0.settings.playbackSpeed = value }
+                    })) {
+                        ForEach([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3], id: \.self) { Text(rateLabel($0)).tag($0) }
+                    }
+                    Picker("快进 / 快退", selection: Binding(get: { store.config.settings.seekInterval }, set: { value in
+                        store.update { $0.settings.seekInterval = value }
+                    })) {
+                        ForEach([5, 10, 15, 30, 60], id: \.self) { Text("\($0) 秒").tag($0) }
+                    }
+                    Toggle("自动隐藏控制栏", isOn: Binding(get: { store.config.settings.autoHideControls }, set: { value in
+                        store.update { $0.settings.autoHideControls = value }
+                    }))
+                }
+                Section("文件与图片") {
+                    Picker("目录显示方式", selection: Binding(get: { store.config.settings.browserLayout }, set: { value in
+                        store.update { $0.settings.browserLayout = value }
+                    })) {
+                        ForEach(BrowserLayout.allCases) { Text($0.title).tag($0) }
+                    }
+                    Picker("图片默认方向", selection: Binding(get: { store.config.settings.imageOrientation }, set: { value in
+                        store.update { $0.settings.imageOrientation = value }
+                    })) {
+                        ForEach(PlayerOrientation.allCases) { Text($0.title).tag($0) }
+                    }
+                }
+                Section("字幕") {
+                    Stepper("新字幕默认字号：\(Int(store.config.settings.subtitleSize)) pt", value: Binding(get: { store.config.settings.subtitleSize }, set: { value in
+                        store.update { $0.settings.subtitleSize = value }
+                    }), in: 12...48, step: 1)
+                }
+                Section("资料库") {
+                    LabeledContent("服务器", value: String(store.config.servers.count))
+                    LabeledContent("视频记录", value: String(store.config.videos.count))
+                    LabeledContent("精选片段", value: String(store.config.videos.reduce(0) { $0 + $1.segments.count }))
+                }
+                Section("数据") {
+                    NavigationLink { BackupView(store: store) } label: { Label("数据与备份", systemImage: "externaldrive") }
+                    Button("清除图片缓存", systemImage: "photo.on.rectangle.angled") {
+                        Task { await app.imageLoader.clear(); cacheCleared = true }
+                    }
+                }
+                Section("关于") {
+                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0")
+                    LabeledContent("视频内核", value: "VLC")
+                }
+            }
+            .navigationTitle("设置")
+            .alert("图片缓存已清除", isPresented: $cacheCleared) { Button("好", role: .cancel) {} }
+        }
+    }
+}

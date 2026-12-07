@@ -39,5 +39,9 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>连接电脑的 SMB 共享目录，播放视频并读取字幕、图片。</string>
+	<key>UIRequiresFullScreen</key>
+	<true/>
 </dict>
 </plist>

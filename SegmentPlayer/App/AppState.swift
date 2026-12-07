@@ -1,0 +1,126 @@
+import Foundation
+import Observation
+
+enum MediaPresentation: Identifiable {
+    case video(PlaybackSession)
+    case images(ImageGallery)
+
+    var id: UUID {
+        switch self {
+        case .video(let session): return session.id
+        case .images(let gallery): return gallery.id
+        }
+    }
+}
+
+@MainActor @Observable
+final class AppState {
+    let store = ConfigStore()
+    let imageLoader = ImageLoader()
+    private(set) var presentation: MediaPresentation?
+    var errorMessage: String?
+
+    func client(for id: UUID) throws -> SMBClient {
+        guard let server = store.config.server(id) else { throw AppFailure("找不到此服务器，请重新添加。") }
+        return SMBClient(server: server, password: store.password(for: id))
+    }
+
+    func open(_ reference: MediaReference, segment: Segment? = nil) {
+        do { try present(prepare(reference), segment: segment) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    func playFavorites(_ entries: [FavoriteEntry], mode: SegmentQueueMode) {
+        guard let queue = SegmentQueue(entries: entries, mode: mode) else { return }
+        do { try present(prepare(queue.current.reference), segment: queue.current.segment, queue: queue) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    func importLocal(_ url: URL) {
+        let reference = MediaReference.local(path: url.standardizedFileURL.path)
+        switch MediaKind.classify(url.lastPathComponent) {
+        case .video:
+            do { try present(prepareLocal(url, reference: reference)) }
+            catch { errorMessage = error.localizedDescription }
+        case .image:
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let item = MediaItem(reference: reference, kind: .image, size: values?.fileSize.map { Int64($0) }, modified: values?.contentModificationDate)
+            openGallery([item], startingAt: reference, localURL: url)
+        default: errorMessage = "请选择支持的视频或图片文件。"
+        }
+    }
+
+    private func present(_ media: PreparedPlayback, segment: Segment? = nil, queue: SegmentQueue? = nil) {
+        closeMedia()
+        presentation = .video(PlaybackSession(media: media, store: store, initialSegment: segment, queue: queue, resolve: { [weak self] reference in
+            guard let self else { throw AppFailure("播放器已关闭。") }
+            return try self.prepare(reference)
+        }))
+    }
+
+    func openGallery(_ items: [MediaItem], startingAt reference: MediaReference, localURL: URL? = nil) {
+        guard let gallery = ImageGallery(items: items, startingAt: reference, localURL: localURL) else { return }
+        closeMedia()
+        presentation = .images(gallery)
+    }
+
+    func loadImage(_ item: MediaItem, rendition: ImageRendition, localURL: URL? = nil, priority: Bool = false) async throws -> DecodedImage {
+        let source: ImageLoader.Source
+        switch item.reference {
+        case .smb(let id, _, _): source = .smb(try client(for: id))
+        case .local(let path): source = .local(localURL ?? URL(fileURLWithPath: path))
+        }
+        return try await imageLoader.load(item, rendition: rendition, source: source, priority: priority)
+    }
+
+    private func prepare(_ reference: MediaReference) throws -> PreparedPlayback {
+        switch reference {
+        case let .smb(serverID, share, path):
+            let client = try client(for: serverID)
+            let url = try client.server.mediaURL(share: share, path: path)
+            let record = try store.rememberVideo(reference)
+            return PreparedPlayback(record: record,
+                request: PlaybackRequest(url: url, smbServer: client.server, password: client.password,
+                    resumeAt: record.position, speed: store.config.settings.playbackSpeed, aspect: store.config.settings.aspect))
+        case .local:
+            guard let bookmark = store.config.video(reference)?.bookmark else { throw AppFailure("请在最近播放或精选片段的菜单中重新关联本地视频。") }
+            var stale = false
+            let url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+            return try prepareLocal(url, reference: reference)
+        }
+    }
+
+    private func prepareLocal(_ url: URL, reference: MediaReference) throws -> PreparedPlayback {
+        guard MediaKind.classify(url.lastPathComponent) == .video else { throw AppFailure("请选择视频文件。") }
+        let accessed = url.startAccessingSecurityScopedResource()
+        do {
+            guard FileManager.default.isReadableFile(atPath: url.path) else { throw AppFailure("无法读取所选文件。") }
+            let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let record = try store.rememberVideo(reference, bookmark: bookmark)
+            return PreparedPlayback(record: record,
+                request: PlaybackRequest(url: url, resumeAt: record.position, speed: store.config.settings.playbackSpeed, aspect: store.config.settings.aspect),
+                localAccess: accessed ? url : nil)
+        } catch {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+            throw error
+        }
+    }
+
+    func relinkLocal(videoID: UUID, url: URL) throws {
+        guard MediaKind.classify(url.lastPathComponent) == .video else { throw AppFailure("请选择视频文件。") }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard FileManager.default.isReadableFile(atPath: url.path) else { throw AppFailure("无法读取所选文件。") }
+        let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        var config = store.config
+        try config.relinkLocal(videoID: videoID, reference: .local(path: url.standardizedFileURL.path), bookmark: bookmark)
+        try store.replace(config)
+    }
+
+    func closeMedia() {
+        if case .video(let session)? = presentation { session.close() }
+        presentation = nil
+    }
+}

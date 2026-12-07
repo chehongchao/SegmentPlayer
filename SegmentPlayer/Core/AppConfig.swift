@@ -1,0 +1,93 @@
+import Foundation
+
+enum PlayerOrientation: String, Codable, CaseIterable, Identifiable {
+    case portrait, landscape, automatic
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .portrait: return "竖屏"
+        case .landscape: return "横屏"
+        case .automatic: return "自动旋转"
+        }
+    }
+}
+
+enum VideoAspect: String, Codable, CaseIterable, Identifiable {
+    case fit, fill, widescreen, standard
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .fit: return "适应屏幕"
+        case .fill: return "填满屏幕"
+        case .widescreen: return "16:9"
+        case .standard: return "4:3"
+        }
+    }
+}
+
+struct Preferences: Codable, Equatable {
+    var orientation: PlayerOrientation = .portrait
+    var seekInterval: Int = 10
+    var playbackSpeed: Double = 1
+    var autoHideControls = true
+    var subtitleSize: Double = 22
+    var aspect: VideoAspect = .fit
+    var sort: BrowserSort = .name
+    var filter: BrowserFilter = .all
+    var favoriteSort: FavoriteSort = .manual
+    var browserLayout: BrowserLayout = .list
+    var imageOrientation: PlayerOrientation = .portrait
+}
+
+struct VideoRecord: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var reference: MediaReference
+    var bookmark: Data?
+    var position: Double = 0
+    var duration: Double = 0
+    var lastPlayed: Date?
+    var nextSegmentNumber = 1
+    var segments: [Segment] = []
+    var subtitles: [SubtitleTrack] = []
+    var embeddedSubtitleID: Int32 = -1
+    var embeddedSubtitleDelay: Double = 0
+    var audioTrackID: Int32?
+    var subtitleAutoLoaded = false
+}
+
+struct AppConfig: Codable, Equatable {
+    var settings = Preferences()
+    var servers: [SMBServer] = []
+    var videos: [VideoRecord] = []
+    var collections: [SegmentCollection] = []
+    var segmentOrder: [UUID] = []
+    var lastDirectory: DirectoryLocation?
+
+    func server(_ id: UUID) -> SMBServer? { servers.first { $0.id == id } }
+    func video(_ reference: MediaReference) -> VideoRecord? { videos.first { $0.reference == reference } }
+
+    mutating func upsert(_ server: SMBServer) {
+        if let i = servers.firstIndex(where: { $0.id == server.id }) { servers[i] = server }
+        else { servers.append(server) }
+    }
+    mutating func rememberVideo(_ reference: MediaReference, bookmark: Data? = nil, now: Date = Date()) -> UUID {
+        if let i = videos.firstIndex(where: { $0.reference == reference }) {
+            videos[i].lastPlayed = now
+            if let bookmark { videos[i].bookmark = bookmark }
+            return videos[i].id
+        }
+        let record = VideoRecord(reference: reference, bookmark: bookmark, lastPlayed: now)
+        videos.append(record)
+        return record.id
+    }
+    mutating func updateVideo(_ id: UUID, _ change: (inout VideoRecord) -> Void) {
+        guard let i = videos.firstIndex(where: { $0.id == id }) else { return }
+        change(&videos[i])
+    }
+    /// Export portable business data, never device-specific security-scoped bookmarks.
+    func portableCopy() -> Self {
+        var result = self
+        for i in result.videos.indices { result.videos[i].bookmark = nil }
+        return result
+    }
+}
