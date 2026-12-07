@@ -1,4 +1,4 @@
-# SegmentPlayer · v2.0.0
+# SegmentPlayer · v2.0.1
 
 面向 iPhone / iPad 的个人媒体播放器，通过 SMB 连接 Windows 电脑。最低系统 iOS 17.0，使用 SwiftUI、Observation 和 MobileVLCKit；构建使用 GitHub Actions。包含 SMB 资源浏览、视频播放、图片浏览、字幕、跨视频精选队列及完整配置备份。
 
@@ -82,17 +82,19 @@ Tests/
 
 ## GitHub 构建
 
-将完整项目根目录的文件放入自己的 Git 仓库（保留原 `.git` 目录，完整替换 `SegmentPlayer/`、`SegmentPlayer.xcodeproj/`、`Tests/` 等项目内容），包含隐藏的 `.github` 目录及 `Podfile`。工作流使用 GitHub macOS runner，不需要本地 Mac、P12 证书或 Apple ID。
+Windows 上将本次交付的 `SegmentPlayer-v2.0.1.zip` 与独立脚本 `push_v2.0.1.py` 放在同一目录（无需解压），在该目录执行：
 
-```bash
-git add -A
-git commit -m "SegmentPlayer v2.0.0"
-git push
+```powershell
+python push_v2.0.1.py
 ```
+
+脚本使用电脑已配置的 Git 登录凭据和提交身份，克隆 `https://github.com/chehongchao/SegmentPlayer.git` 的 `main` 分支到临时目录，完整替换项目源码、工程、测试和当前构建工作流，保留其他无关仓库文件及 Git 历史，自动提交并普通推送。没有变更时不会重复提交。成功后清理临时目录；失败时保留目录并显示错误。脚本独立于项目，不提交进仓库，也不需要证书、密码或 Token。如果 Git 尚未配置，请先完成 Git 登录及 `user.name`、`user.email` 的设置。推送需要仓库写权限与修改 Actions workflow 的权限。
+
+工作流使用 GitHub macOS runner，不需要本地 Mac、P12 证书或 Apple ID。
 
 工作流 `Build unsigned IPA` 自动运行，也可从 Actions 手动运行。它执行核心测试，使用 CocoaPods 获取固定版本 MobileVLCKit 3.7.5，使用 Swift Package Manager 获取 AMSMB2 4.0.3，然后通过 `SegmentPlayer.xcworkspace` 编译 Release iOS arm64 应用（禁用签名），检查运行时框架引用，打包 IPA 和 SHA256 文件并上传 Artifacts。
 
-构建成功后，Artifacts 中的 `SegmentPlayer-2.0.0-unsigned-IPA` 包含 `SegmentPlayer-2.0.0-unsigned.ipa`。签名工具需要正确签名应用及其中的第三方动态框架。构建不上传任何证书或密码。
+构建成功后，Artifacts 中的 `SegmentPlayer-2.0.1-unsigned-IPA` 包含 `SegmentPlayer-2.0.1-unsigned.ipa`。签名工具需要正确签名应用及其中的第三方动态框架。构建不上传任何证书或密码。
 
 如需在 macOS 本地构建，先在项目根目录执行 `pod install`，再打开生成的 `SegmentPlayer.xcworkspace`。
 
@@ -106,7 +108,7 @@ bash Tests/run.sh
 
 测试覆盖时间格式、字幕解析及重叠字幕索引、同名字幕匹配、SMB 路径和资源身份、文件类型及排序、片段命名、AB 区间验证、循环 seek 状态、EOF 处理、全局收藏排序与分类、片段编号与编辑、有限循环次数、跨视频队列顺序/随机/循环调度、完整配置 JSON 读写、无效配置拒绝、密码独立保存、原子写入、图片浏览顺序、边界导航、相邻预加载范围、缩略图缓存标识、GIF 帧调度及图片偏好备份。
 
-SwiftUI/UIKit、ImageIO 实际解码与动画、MobileVLCKit 实际链接和解码、SMB 网络连接、签名安装及真实手势行为需在 GitHub Xcode 构建和 iOS 设备环境验证。
+SwiftUI/UIKit、ImageIO 实际解码与动画、MobileVLCKit 解码、SMB 网络连接、签名安装及真实手势行为仍需在 iOS 设备环境验证。
 
 ## 依赖与许可证
 

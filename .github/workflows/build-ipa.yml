@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      VERSION: 2.0.0
+      VERSION: 2.0.1
     steps:
       - uses: actions/checkout@v4
       - name: Show build tools
@@ -67,7 +67,7 @@ jobs:
           set -euo pipefail
           APP="$RUNNER_TEMP/SegmentBuild/Build/Products/Release-iphoneos/SegmentPlayer.app"
           test -f "$APP/SegmentPlayer"
-          /usr/bin/lipo -verify_arch arm64 "$APP/SegmentPlayer"
+          /usr/bin/lipo "$APP/SegmentPlayer" -verify_arch arm64
           /usr/libexec/PlistBuddy -c 'Print MinimumOSVersion' "$APP/Info.plist"
           /usr/bin/otool -L "$APP/SegmentPlayer"
           # Ensure every direct @rpath framework or dylib actually exists in the bundle.
