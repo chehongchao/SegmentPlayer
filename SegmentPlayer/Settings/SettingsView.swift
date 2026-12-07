@@ -4,6 +4,7 @@ struct SettingsView: View {
     let app: AppState
     private var store: ConfigStore { app.store }
     @State private var cacheCleared = false
+    @State private var cacheMessage = ""
     var body: some View {
         NavigationStack {
             Form {
@@ -57,16 +58,24 @@ struct SettingsView: View {
                 Section("数据") {
                     NavigationLink { BackupView(store: store) } label: { Label("数据与备份", systemImage: "externaldrive") }
                     Button("清除图片缓存", systemImage: "photo.on.rectangle.angled") {
-                        Task { await app.imageLoader.clear(); cacheCleared = true }
+                        Task { await app.imageLoader.clear(); cacheMessage = "图片缓存已清除"; cacheCleared = true }
                     }
                 }
+                Section("视频封面") {
+                    Button("清除视频封面缓存", systemImage: "photo.stack") {
+                        do { try app.coverLoader.clear(); cacheMessage = "视频封面缓存已清除"; cacheCleared = true }
+                        catch { cacheMessage = error.localizedDescription; cacheCleared = true }
+                    }
+                    Text("只清除缓存图片；观看记录、精选片段及自定义封面时间点仍会保留。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section("关于") {
-                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.2")
+                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0")
                     LabeledContent("视频内核", value: "VLC")
                 }
             }
             .navigationTitle("设置")
-            .alert("图片缓存已清除", isPresented: $cacheCleared) { Button("好", role: .cancel) {} }
+            .alert(cacheMessage, isPresented: $cacheCleared) { Button("好", role: .cancel) {} }
         }
     }
 }

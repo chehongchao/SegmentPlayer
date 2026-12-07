@@ -90,10 +90,11 @@ final class ConfigStore {
         restoreRevision = UUID()
     }
 
-    func rememberVideo(_ reference: MediaReference, bookmark: Data? = nil) throws -> VideoRecord {
+    func rememberVideo(_ reference: MediaReference, bookmark: Data? = nil, item: MediaItem? = nil) throws -> VideoRecord {
         var next = config
         let id = next.rememberVideo(reference, bookmark: bookmark)
-        try replace(next)
+        if let item { next.updateVideo(id) { $0.updateMetadata(item) } }
+        if next != config { try replace(next) }
         guard let record = next.videos.first(where: { $0.id == id }) else { throw AppFailure("保存视频记录失败。") }
         return record
     }

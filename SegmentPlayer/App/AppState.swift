@@ -17,6 +17,7 @@ enum MediaPresentation: Identifiable {
 final class AppState {
     let store = ConfigStore()
     let imageLoader = ImageLoader()
+    let coverLoader = VideoCoverLoader()
     private(set) var presentation: MediaPresentation?
     var errorMessage: String?
 
@@ -25,8 +26,8 @@ final class AppState {
         return SMBClient(server: server, password: store.password(for: id))
     }
 
-    func open(_ reference: MediaReference, segment: Segment? = nil) {
-        do { try present(prepare(reference), segment: segment) }
+    func open(_ reference: MediaReference, segment: Segment? = nil, item: MediaItem? = nil, fromStart: Bool = false) {
+        do { try present(prepare(reference, item: item, fromStart: fromStart), segment: segment) }
         catch { errorMessage = error.localizedDescription }
     }
 
@@ -54,7 +55,8 @@ final class AppState {
 
     private func present(_ media: PreparedPlayback, segment: Segment? = nil, queue: SegmentQueue? = nil) {
         closeMedia()
-        presentation = .video(PlaybackSession(media: media, store: store, initialSegment: segment, queue: queue, resolve: { [weak self] reference in
+        coverLoader.setSuspended(true)
+        presentation = .video(PlaybackSession(media: media, store: store, coverLoader: coverLoader, initialSegment: segment, queue: queue, resolve: { [weak self] reference in
             guard let self else { throw AppFailure("播放器已关闭。") }
             return try self.prepare(reference)
         }))
@@ -63,6 +65,7 @@ final class AppState {
     func openGallery(_ items: [MediaItem], startingAt reference: MediaReference, localURL: URL? = nil) {
         guard let gallery = ImageGallery(items: items, startingAt: reference, localURL: localURL) else { return }
         closeMedia()
+        coverLoader.setSuspended(true)
         presentation = .images(gallery)
     }
 
@@ -75,32 +78,80 @@ final class AppState {
         return try await imageLoader.load(item, rendition: rendition, source: source, priority: priority)
     }
 
-    private func prepare(_ reference: MediaReference) throws -> PreparedPlayback {
+    /// Uses the same SMB credentials as playback without touching the watching history.
+    func coverSource(_ reference: MediaReference) throws -> (PlaybackRequest, URL?) {
         switch reference {
         case let .smb(serverID, share, path):
             let client = try client(for: serverID)
             let url = try client.server.mediaURL(share: share, path: path)
-            let record = try store.rememberVideo(reference)
+            return (PlaybackRequest(url: url, smbServer: client.server, password: client.password), nil)
+        case .local:
+            guard let bookmark = store.config.video(reference)?.bookmark else { throw AppFailure("本地视频需要重新关联。") }
+            var stale = false
+            let url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+            let accessed = url.startAccessingSecurityScopedResource()
+            guard FileManager.default.isReadableFile(atPath: url.path) else {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+                throw AppFailure("无法读取本地视频。")
+            }
+            return (PlaybackRequest(url: url), accessed ? url : nil)
+        }
+    }
+
+    /// Store signatures only for existing records, not every file seen in a directory.
+    func updateVideoMetadata(_ entries: [MediaItem]) {
+        let items = Dictionary(entries.filter { $0.kind == .video }.map { ($0.reference, $0) }, uniquingKeysWith: { _, new in new })
+        store.update { config in
+            for i in config.videos.indices {
+                if let item = items[config.videos[i].reference] { config.videos[i].updateMetadata(item) }
+            }
+        }
+    }
+    func markVideo(_ item: MediaItem, completed: Bool) {
+        store.update { config in
+            let id = config.rememberVideo(item.reference)
+            config.updateVideo(id) {
+                $0.updateMetadata(item)
+                if completed { $0.markCompleted(at: Date(), recordPlayback: false) }
+                else { $0.markUnwatched() }
+            }
+        }
+    }
+    func regenerateCover(_ item: MediaItem) {
+        store.update { config in
+            let id = config.rememberVideo(item.reference)
+            config.updateVideo(id) { $0.updateMetadata(item); $0.setCover(at: nil) }
+        }
+    }
+
+    private func prepare(_ reference: MediaReference, item: MediaItem? = nil, fromStart: Bool = false) throws -> PreparedPlayback {
+        switch reference {
+        case let .smb(serverID, share, path):
+            let client = try client(for: serverID)
+            let url = try client.server.mediaURL(share: share, path: path)
+            let record = try store.rememberVideo(reference, item: item)
             return PreparedPlayback(record: record,
                 request: PlaybackRequest(url: url, smbServer: client.server, password: client.password,
-                    resumeAt: record.position, speed: store.config.settings.playbackSpeed, aspect: store.config.settings.aspect))
+                    resumeAt: fromStart ? 0 : record.position, speed: store.config.settings.playbackSpeed, aspect: store.config.settings.aspect))
         case .local:
             guard let bookmark = store.config.video(reference)?.bookmark else { throw AppFailure("请在最近播放或精选片段的菜单中重新关联本地视频。") }
             var stale = false
             let url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-            return try prepareLocal(url, reference: reference)
+            return try prepareLocal(url, reference: reference, fromStart: fromStart)
         }
     }
 
-    private func prepareLocal(_ url: URL, reference: MediaReference) throws -> PreparedPlayback {
+    private func prepareLocal(_ url: URL, reference: MediaReference, fromStart: Bool = false) throws -> PreparedPlayback {
         guard MediaKind.classify(url.lastPathComponent) == .video else { throw AppFailure("请选择视频文件。") }
         let accessed = url.startAccessingSecurityScopedResource()
         do {
             guard FileManager.default.isReadableFile(atPath: url.path) else { throw AppFailure("无法读取所选文件。") }
             let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-            let record = try store.rememberVideo(reference, bookmark: bookmark)
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let item = MediaItem(reference: reference, kind: .video, size: values?.fileSize.map { Int64($0) }, modified: values?.contentModificationDate)
+            let record = try store.rememberVideo(reference, bookmark: bookmark, item: item)
             return PreparedPlayback(record: record,
-                request: PlaybackRequest(url: url, resumeAt: record.position, speed: store.config.settings.playbackSpeed, aspect: store.config.settings.aspect),
+                request: PlaybackRequest(url: url, resumeAt: fromStart ? 0 : record.position, speed: store.config.settings.playbackSpeed, aspect: store.config.settings.aspect),
                 localAccess: accessed ? url : nil)
         } catch {
             if accessed { url.stopAccessingSecurityScopedResource() }
@@ -115,12 +166,19 @@ final class AppState {
         guard FileManager.default.isReadableFile(atPath: url.path) else { throw AppFailure("无法读取所选文件。") }
         let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         var config = store.config
-        try config.relinkLocal(videoID: videoID, reference: .local(path: url.standardizedFileURL.path), bookmark: bookmark)
+        let reference = MediaReference.local(path: url.standardizedFileURL.path)
+        try config.relinkLocal(videoID: videoID, reference: reference, bookmark: bookmark)
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        config.updateVideo(videoID) {
+            $0.fileSize = values?.fileSize.map { Int64($0) }
+            $0.fileModified = values?.contentModificationDate
+        }
         try store.replace(config)
     }
 
     func closeMedia() {
         if case .video(let session)? = presentation { session.close() }
         presentation = nil
+        coverLoader.setSuspended(false)
     }
 }

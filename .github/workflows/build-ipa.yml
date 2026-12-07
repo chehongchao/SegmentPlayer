@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      VERSION: 2.0.2
+      VERSION: 2.1.0
     steps:
       - uses: actions/checkout@v4
       - name: Show build tools

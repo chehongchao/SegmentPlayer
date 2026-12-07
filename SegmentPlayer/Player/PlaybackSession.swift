@@ -25,8 +25,13 @@ final class PlaybackSession: Identifiable {
     private(set) var loop = ABLoop()
     private(set) var playingSegmentID: UUID?
     private(set) var orientation: PlayerOrientation
+    private(set) var savingCover = false
     var errorMessage: String?
     @ObservationIgnored private let store: ConfigStore
+    @ObservationIgnored private let coverLoader: VideoCoverLoader
+    @ObservationIgnored private var lastRecordedPlayed = 0.0
+    @ObservationIgnored private var ordinaryEndRecorded = false
+    @ObservationIgnored private var endHandled = false
     @ObservationIgnored private var request: PlaybackRequest
     @ObservationIgnored private var localAccess: URL?
     @ObservationIgnored private var started = false
@@ -35,11 +40,12 @@ final class PlaybackSession: Identifiable {
     @ObservationIgnored private var pendingInitialSegment: Segment?
     @ObservationIgnored private var loopSeekStarted: Date?
 
-    init(media: PreparedPlayback, store: ConfigStore, initialSegment: Segment? = nil,
+    init(media: PreparedPlayback, store: ConfigStore, coverLoader: VideoCoverLoader, initialSegment: Segment? = nil,
          queue: SegmentQueue? = nil, resolve: @escaping @MainActor (MediaReference) throws -> PreparedPlayback) {
         self.record = media.record
         self.request = media.request
         self.store = store
+        self.coverLoader = coverLoader
         self.localAccess = media.localAccess
         self.queue = queue
         self.resolve = resolve
@@ -65,6 +71,10 @@ final class PlaybackSession: Identifiable {
         openMedia()
     }
     private func openMedia() {
+        lastRecordedPlayed = 0
+        ordinaryEndRecorded = false
+        endHandled = false
+        lastSaved = Date()
         if let segment = pendingInitialSegment {
             request.resumeAt = 0
             request.speed = segment.speed
@@ -80,6 +90,8 @@ final class PlaybackSession: Identifiable {
             return
         }
         if let segment = pendingInitialSegment {
+            if !engine.wantsPlayback && engine.status != .ended { pendingStarted = nil; return }
+            if pendingStarted == nil { pendingStarted = Date() }
             if engine.ready, engine.seekable, engine.duration > 0, !engine.seeking {
                 pendingInitialSegment = nil
                 pendingStarted = nil
@@ -90,6 +102,15 @@ final class PlaybackSession: Identifiable {
                 failSegment(AppFailure("视频无法定位到精选片段。"))
             }
             return
+        }
+        // Persist the first confirmed viewing without waiting for the five-second checkpoint.
+        if engine.ready && !engine.seeking && engine.playedSeconds >= 2 && lastRecordedPlayed < 2 { checkpoint() }
+        if engine.status == .ended && !endHandled {
+            endHandled = true
+            if loop.range == nil && queue == nil && !queueFinished && engine.playedSeconds >= 2 {
+                ordinaryEndRecorded = true
+                checkpoint()
+            }
         }
         if engine.ready {
             var nextLoop = loop
@@ -139,6 +160,11 @@ final class PlaybackSession: Identifiable {
     }
     func jump(_ seconds: Double) { seek(to: min(engine.duration, max(0, engine.position + seconds))) }
     private func restart(at position: Double) {
+        checkpoint()
+        lastRecordedPlayed = 0
+        ordinaryEndRecorded = false
+        endHandled = false
+        lastSaved = Date()
         var next = request
         next.resumeAt = position
         next.speed = engine.speed
@@ -297,18 +323,46 @@ final class PlaybackSession: Identifiable {
         engine.pause()
         errorMessage = error.localizedDescription
     }
+    /// Record actual playback, never just opening a file or generating a thumbnail.
     func checkpoint() {
         guard engine.ready, !engine.seeking, pendingInitialSegment == nil else { return }
-        let position = engine.status == .ended ? 0 : engine.position
         let duration = engine.duration
+        let played = engine.playedSeconds
+        // Avoid overwriting a previous resume position while still opening or positioning.
+        guard played > 0 || ordinaryEndRecorded else { return }
+        let position = ordinaryEndRecorded ? 0 : min(max(0, engine.position), max(0, duration - (engine.status == .ended ? 0.5 : 0)))
         guard position.isFinite, duration.isFinite, duration > 0 else { return }
+        let now = Date()
         store.update { config in
             config.updateVideo(record.id) {
                 $0.position = position
                 $0.duration = duration
+                if ordinaryEndRecorded && (!($0.isCompleted) || played > lastRecordedPlayed) { $0.markCompleted(at: now) }
+                else if played >= 2 && played > lastRecordedPlayed { $0.markWatched(at: now) }
             }
         }
-        lastSaved = Date()
+        lastRecordedPlayed = max(lastRecordedPlayed, played)
+        lastSaved = now
+    }
+
+    func setCurrentCover() async throws {
+        guard !savingCover, engine.hasFrame else { throw AppFailure("请等待视频画面就绪。") }
+        savingCover = true
+        defer { savingCover = false }
+        let token = mediaRevision
+        let videoID = record.id
+        let time = engine.position
+        let duration = engine.duration
+        let image = try await engine.captureFrame()
+        guard !closed, mediaRevision == token else { throw CancellationError() }
+        var next = store.config
+        next.updateVideo(videoID) {
+            $0.setCover(at: max(0, time))
+            if duration > 0 { $0.duration = duration }
+        }
+        guard let updated = next.videos.first(where: { $0.id == videoID }) else { throw AppFailure("视频记录已不存在。") }
+        try coverLoader.saveSnapshot(image, key: VideoCoverKey(item: updated.mediaItem, record: updated))
+        try store.replace(next)
     }
     func close() {
         guard !closed else { return }

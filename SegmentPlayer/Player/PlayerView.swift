@@ -37,15 +37,21 @@ struct PlayerView: View {
                 if controlsVisible {
                     controlChrome(landscape: landscape)
                         .transition(.opacity)
-                    if (engine.ready || session.queueFinished) && !engine.loading && engine.errorMessage == nil {
+                    if (engine.canToggle || session.queueFinished) && engine.errorMessage == nil {
                         TransportControls(session: session, onActivity: touch)
                             .position(x: size.width / 2, y: size.height / 2)
                     }
                 }
                 if engine.loading {
-                    ProgressView().controlSize(.large).tint(.white)
-                        .padding(18).background(.black.opacity(0.5), in: Circle())
-                        .allowsHitTesting(false)
+                    // Keep transport controls usable while the network input opens/buffers.
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.white)
+                        Text(engine.status == .opening ? "正在打开…" : "缓冲中…").font(.caption)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(.black.opacity(0.75), in: Capsule())
+                    .position(x: size.width / 2, y: max(44, size.height / 2 - (controlsVisible ? 70 : 0)))
+                    .allowsHitTesting(false)
                 }
                 if let message = engine.errorMessage {
                     VStack(spacing: 14) {
@@ -111,6 +117,9 @@ struct PlayerView: View {
             }
         }
         .onChange(of: session.orientation) { _, _ in applyOrientation(); touch() }
+        .onChange(of: engine.status) { _, status in
+            if status == .ended || status == .paused || status == .failed { touch() }
+        }
         .onChange(of: engine.wantsPlayback) { _, playing in
             UIApplication.shared.isIdleTimerDisabled = playing
             if !playing { touch() }
@@ -138,6 +147,15 @@ struct PlayerView: View {
                 Text(session.record.reference.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Menu {
+                    Button("将当前画面设为封面", systemImage: "photo.badge.plus") {
+                        touch()
+                        Task {
+                            do {
+                                try await session.setCurrentCover()
+                                showFeedback(GestureFeedback(icon: "checkmark.circle", text: "已设为视频封面"))
+                            } catch is CancellationError {} catch { session.errorMessage = error.localizedDescription }
+                        }
+                    }.disabled(!engine.hasFrame || session.savingCover)
                     Section("画面比例") {
                         ForEach(VideoAspect.allCases) { aspect in
                             Button { session.setAspect(aspect); touch() } label: {
@@ -192,7 +210,11 @@ struct PlayerView: View {
                         .font(.caption).foregroundStyle(.white.opacity(0.8))
                 }
                 PlaybackTimeline(session: session, onActivity: touch, onDragging: setInteracting)
-                HStack(spacing: landscape ? 20 : 0) {
+                HStack(spacing: landscape ? 12 : 0) {
+                    MediaIconButton(icon: engine.wantsPlayback ? "pause.fill" : "play.fill", title: engine.wantsPlayback ? "暂停" : "播放") {
+                        session.togglePlayback(); touch()
+                    }.disabled(!engine.canToggle && !session.queueFinished)
+                    Spacer(minLength: 0)
                     Menu {
                         ForEach([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3], id: \.self) { speed in
                             Button { session.setSpeed(speed); touch() } label: {
@@ -232,7 +254,7 @@ struct PlayerView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, landscape ? 24 : 18)
+            .padding(.horizontal, landscape ? 24 : 8)
             .padding(.bottom, 6)
             .background(alignment: .bottom) {
                 LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom)

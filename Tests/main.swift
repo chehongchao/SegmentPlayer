@@ -57,7 +57,7 @@ check(Segment(number: 2, start: 10, end: 20).displayName(video: ref) == "Movie -
 check(!Segment(number: 1, start: 20, end: 10).isValid && !Segment(number: 1, start: 1, end: 2, repeats: 0).isValid, "invalid segment rejected")
 var config = AppConfig()
 config.upsert(server)
-let id = config.rememberVideo(ref, now: Date(timeIntervalSince1970: 1))
+let id = config.rememberVideo(ref)
 let differentID = config.rememberVideo(ref2)
 check(id != differentID && config.rememberVideo(ref) == id && config.videos.count == 2, "stable persisted record identity")
 config.updateVideo(id) { $0.segments = [segment]; $0.subtitles = [v]; $0.position = 10; $0.duration = 60 }
@@ -158,8 +158,8 @@ var library = AppConfig()
 library.upsert(edited)
 let movieA = MediaReference.smb(serverID: edited.id, share: "Videos", path: "电影/Movie A.mkv")
 let movieB = MediaReference.smb(serverID: edited.id, share: "Videos", path: "剧集/Movie B.avi")
-let videoA = library.rememberVideo(movieA, now: Date(timeIntervalSince1970: 20.125))
-let videoB = library.rememberVideo(movieB, now: Date(timeIntervalSince1970: 21.125))
+let videoA = library.rememberVideo(movieA)
+let videoB = library.rememberVideo(movieB)
 library.updateVideo(videoA) { $0.duration = 200; $0.subtitles = [styled]; $0.embeddedSubtitleID = 4; $0.position = 42.5 }
 library.updateVideo(videoB) { $0.duration = 300; $0.position = 12.5 }
 var dialogue = SegmentCollection(name: "  经典对白  ")
@@ -245,7 +245,7 @@ for pass in 1...4 {
 }
 check(advanceAt == 4 && finiteLoop.completed == 4, "finite repeats integrate with stale seek protection")
 
-let restoredLocalID = library.rememberVideo(.local(path: "/old/device/Local.mp4"), bookmark: Data([8, 9]), now: Date(timeIntervalSince1970: 22))
+let restoredLocalID = library.rememberVideo(.local(path: "/old/device/Local.mp4"), bookmark: Data([8, 9]))
 try library.saveSegment(videoID: restoredLocalID, segment: Segment(number: 1, title: "本地", start: 5, end: 8))
 library.lastDirectory = DirectoryLocation(serverID: edited.id, share: "Videos", path: "电影")
 library.settings.favoriteSort = .video
@@ -325,4 +325,91 @@ imageConfig.settings.imageOrientation = .automatic
 let restoredImages = try ConfigBackup.decode(ConfigBackup.encode(imageConfig))
 check(restoredImages.settings.browserLayout == .grid && restoredImages.settings.imageOrientation == .automatic && restoredImages == imageConfig, "portable backup retains image and grid preferences")
 check(Preferences().browserLayout == .list && Preferences().imageOrientation == .portrait && Preferences().orientation == .portrait, "portrait and list defaults")
+// Native playback reconciliation: a buffering event must not override an advancing clock.
+var clock = PlaybackClock()
+clock.reset(at: 100)
+check(clock.observe(raw: .buffering, nativePlaying: false, hasVideo: false, wantsPlayback: true, time: 0, seeking: false, rate: 1, now: 100) == .opening, "opening before media actually starts")
+check(clock.observe(raw: .buffering, nativePlaying: false, hasVideo: true, wantsPlayback: true, time: 0.3, seeking: false, rate: 1, now: 100.3) == .playing && clock.started, "clock motion overrides stale native buffering event")
+check(clock.observe(raw: .buffering, nativePlaying: false, hasVideo: true, wantsPlayback: true, time: 0.3, seeking: false, rate: 1, now: 100.8) == .playing, "short native clock gap does not show spinner")
+check(clock.observe(raw: .playing, nativePlaying: true, hasVideo: true, wantsPlayback: true, time: 0.3, seeking: false, rate: 1, now: 102) == .buffering, "stalled native clock triggers buffering even with playing event")
+check(clock.observe(raw: .buffering, nativePlaying: true, hasVideo: true, wantsPlayback: false, time: 0.4, seeking: false, rate: 1, now: 102.1) == .paused, "pause intent overrides stale native playback state")
+clock.commanded(at: 103)
+check(clock.observe(raw: .buffering, nativePlaying: false, hasVideo: true, wantsPlayback: true, time: 0.4, seeking: false, rate: 1, now: 103) == .buffering, "resume waits for native activity")
+for i in 1...12 {
+    _ = clock.observe(raw: .buffering, nativePlaying: false, hasVideo: true, wantsPlayback: true, time: 0.4 + Double(i) * 0.25, seeking: false, rate: 1, now: 103 + Double(i) * 0.25)
+}
+check(clock.playedSeconds > 2 && clock.playedSeconds < 3, "actual playback accumulates confirmed watching time")
+let watchedTime = clock.playedSeconds
+clock.commanded(at: 107)
+_ = clock.observe(raw: .buffering, nativePlaying: true, hasVideo: true, wantsPlayback: true, time: 3.4, seeking: true, rate: 1, now: 107)
+_ = clock.observe(raw: .playing, nativePlaying: true, hasVideo: true, wantsPlayback: true, time: 800, seeking: true, rate: 1, now: 107.1)
+check(clock.playedSeconds == watchedTime, "seek does not count as watched media")
+clock.commanded(at: 107.2)
+_ = clock.observe(raw: .playing, nativePlaying: true, hasVideo: true, wantsPlayback: true, time: 800, seeking: false, rate: 1, now: 107.2)
+_ = clock.observe(raw: .playing, nativePlaying: true, hasVideo: true, wantsPlayback: true, time: 800.5, seeking: false, rate: 1, now: 107.7)
+_ = clock.observe(raw: .playing, nativePlaying: true, hasVideo: true, wantsPlayback: true, time: 801, seeking: false, rate: 1, now: 108.2)
+check(abs(clock.playedSeconds - watchedTime - 0.5) < 0.00001, "watch clock resumes after seeking without counting jump")
+check(clock.observe(raw: .ended, nativePlaying: false, hasVideo: false, wantsPlayback: true, time: 801, seeking: false, rate: 1, now: 108.4) == .ended, "native completion overrides recent motion")
+check(clock.observe(raw: .failed, nativePlaying: false, hasVideo: false, wantsPlayback: false, time: nil, seeking: false, rate: 1, now: 108.5) == .failed, "native error overrides pause intent")
+clock.reset(at: 200)
+check(!clock.started && clock.playedSeconds == 0, "new video resets playback observation")
+_ = clock.observe(raw: .buffering, nativePlaying: false, hasVideo: true, wantsPlayback: true, time: 0, seeking: true, rate: 1, now: 200)
+_ = clock.observe(raw: .buffering, nativePlaying: false, hasVideo: true, wantsPlayback: true, time: 1, seeking: true, rate: 1, now: 201)
+check(clock.started && clock.playedSeconds == 0, "pending resume can become ready without counting viewing")
+// Watching history and directory groups. Records from unrelated folders cannot be pinned.
+var watchConfig = AppConfig()
+watchConfig.upsert(server)
+let watchedID = watchConfig.rememberVideo(first.reference)
+check(watchConfig.video(first.reference)?.lastPlayed == nil && watchConfig.video(first.reference)?.isWatched == false, "opening or remembering a file is not a viewing event")
+watchConfig.updateVideo(watchedID) { $0.duration = 100; $0.position = 35; $0.markWatched(at: Date(timeIntervalSince1970: 10)) }
+check(watchConfig.video(first.reference)?.watchDescription == "已播放 35%", "watched record shows accurate progress")
+let olderID = watchConfig.rememberVideo(second.reference)
+watchConfig.updateVideo(olderID) { $0.markWatched(at: Date(timeIntervalSince1970: 5)) }
+let manual = MediaItem(reference: .smb(serverID: server.id, share: "Videos", path: "Manual.mp4"), kind: .video)
+let manualID = watchConfig.rememberVideo(manual.reference)
+watchConfig.updateVideo(manualID) { $0.markCompleted(at: Date(timeIntervalSince1970: 1000), recordPlayback: false) }
+check(watchConfig.video(manual.reference)?.isCompleted == true && watchConfig.video(manual.reference)?.lastPlayed == nil, "manual completed marking is not a real last-played event")
+let unseen = MediaItem(reference: .smb(serverID: server.id, share: "Videos", path: "Unseen.mkv"), kind: .video)
+let otherDir = MediaItem(reference: ref2, kind: .video)
+let outsideID = watchConfig.rememberVideo(otherDir.reference)
+watchConfig.updateVideo(outsideID) { $0.markWatched(at: Date(timeIntervalSince1970: 2000)) }
+let directory = [folder, first, second, manual, unseen, photo]
+let watchRecords = Dictionary(uniqueKeysWithValues: watchConfig.videos.map { ($0.reference, $0) })
+let groups = WatchGroups.sections(all: directory, visible: directory, records: watchRecords, filter: .all)
+check(groups.map(\.kind) == [.folders, .lastWatched, .unwatched, .watched, .images], "directory watch sections ordered with latest video first")
+check(groups.first(where: { $0.kind == .lastWatched })?.items == [first], "latest actual video is directory scoped and excludes manual marking")
+check(groups.first(where: { $0.kind == .watched })?.items == [second, manual] && groups.flatMap(\.items).count == directory.count, "watched section excludes latest duplicate")
+let searched = WatchGroups.sections(all: directory, visible: [second], records: watchRecords, filter: .all)
+check(searched.count == 1 && searched.first?.kind == .watched, "search does not relabel another video as last watched")
+let unread = WatchGroups.sections(all: directory, visible: directory, records: watchRecords, filter: .unwatched)
+check(unread.flatMap(\.items) == [folder, unseen, photo], "unwatched filter retains nonvideo items")
+let viewed = WatchGroups.sections(all: directory, visible: directory, records: watchRecords, filter: .watched)
+check(viewed.flatMap(\.items) == [folder, first, second, manual, photo], "watched filter includes pinned and completed videos")
+watchConfig.updateVideo(watchedID) { $0.markCompleted(at: Date(timeIntervalSince1970: 30)) }
+check(watchConfig.video(first.reference)?.progress == 1 && watchConfig.video(first.reference)?.position == 0, "natural completion retains completed status and resets resume")
+watchConfig.updateVideo(watchedID) { $0.markUnwatched() }
+check(watchConfig.video(first.reference)?.isWatched == false && watchConfig.video(first.reference)?.completedAt == nil && watchConfig.video(first.reference)?.lastPlayed == nil, "mark unread clears playback history")
+// Cover generation target and cache identity, plus portable JSON state.
+check(VideoCoverKey.automaticTime(duration: 60) == 6 && VideoCoverKey.automaticTime(duration: 6600) == 300, "automatic cover targets 10 percent with five-minute cap")
+check(VideoCoverKey.automaticTime(duration: 0) == 0 && VideoCoverKey.automaticTime(duration: .nan) == 0, "invalid duration rejected for cover target")
+let autoCover = VideoCoverKey(item: first, record: nil)
+var replacement = first; replacement.size = 999
+check(autoCover != VideoCoverKey(item: replacement, record: nil), "video replacement size invalidates cover")
+replacement = first; replacement.modified = Date(timeIntervalSince1970: 4)
+check(autoCover != VideoCoverKey(item: replacement, record: nil), "video modification time invalidates cover")
+watchConfig.updateVideo(watchedID) { $0.updateMetadata(first); $0.setCover(at: 24); $0.markWatched(at: Date(timeIntervalSince1970: 40)) }
+let customized = watchConfig.video(first.reference)!
+let customKey = VideoCoverKey(item: first, record: customized)
+check(customKey != autoCover && customKey.time == 24, "chosen cover changes cache identity")
+check(customKey == VideoCoverKey(item: customized.mediaItem, record: customized), "browser and player generate same cover key")
+var regenerated = customized; regenerated.setCover(at: nil)
+check(VideoCoverKey(item: first, record: regenerated) != autoCover, "manual regeneration invalidates prior automatic cache")
+watchConfig.settings.watchFilter = .watched
+let watchBackup = try ConfigBackup.encode(watchConfig)
+let restoredWatch = try ConfigBackup.decode(watchBackup)
+check(restoredWatch == watchConfig && restoredWatch.settings.videoWatchFilter == .watched, "complete JSON roundtrip preserves watch state cover time and filter")
+check(restoredWatch.video(first.reference)?.coverTime == 24 && restoredWatch.video(manual.reference)?.isCompleted == true, "portable backup retains chosen cover and completed history")
+var malformedCover = watchConfig
+malformedCover.updateVideo(watchedID) { $0.coverTime = -2 }
+check((try? ConfigBackup.decode(ConfigBackup.encode(malformedCover))) == nil, "invalid custom cover time rejected by backup validation")
 print("All core tests passed.")

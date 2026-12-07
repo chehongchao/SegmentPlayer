@@ -37,6 +37,8 @@ struct Preferences: Codable, Equatable {
     var favoriteSort: FavoriteSort = .manual
     var browserLayout: BrowserLayout = .list
     var imageOrientation: PlayerOrientation = .portrait
+    var watchFilter: WatchFilter?
+    var videoWatchFilter: WatchFilter { watchFilter ?? .all }
 }
 
 struct VideoRecord: Codable, Identifiable, Equatable {
@@ -46,6 +48,40 @@ struct VideoRecord: Codable, Identifiable, Equatable {
     var position: Double = 0
     var duration: Double = 0
     var lastPlayed: Date?
+    // Opening a file does not prove that it has been watched.
+    var viewed: Bool?
+    var completedAt: Date?
+    var coverTime: Double?
+    var coverRevision: UUID?
+    var fileSize: Int64?
+    var fileModified: Date?
+
+    var isWatched: Bool { viewed == true }
+    var isCompleted: Bool { isWatched && completedAt != nil }
+    var progress: Double { isCompleted ? 1 : (duration > 0 ? min(1, max(0, position / duration)) : 0) }
+    var mediaItem: MediaItem { MediaItem(reference: reference, kind: .video, size: fileSize, modified: fileModified) }
+    var watchDescription: String {
+        if isCompleted { return "已看完" }
+        if !isWatched { return "未观看" }
+        if duration > 0 && position > 0 { return "已播放 \(Int(progress * 100))%" }
+        return "已观看"
+    }
+    mutating func markWatched(at date: Date) { viewed = true; lastPlayed = date }
+    mutating func markCompleted(at date: Date, recordPlayback: Bool = true) {
+        if recordPlayback { markWatched(at: date) }
+        else {
+            if !isWatched { lastPlayed = nil }
+            viewed = true
+        }
+        completedAt = date
+        position = 0
+    }
+    mutating func markUnwatched() { viewed = false; lastPlayed = nil; completedAt = nil; position = 0 }
+    mutating func setCover(at time: Double?) { coverTime = time; coverRevision = UUID() }
+    mutating func updateMetadata(_ item: MediaItem) {
+        if let size = item.size { fileSize = size }
+        if let modified = item.modified { fileModified = modified }
+    }
     var nextSegmentNumber = 1
     var segments: [Segment] = []
     var subtitles: [SubtitleTrack] = []
@@ -70,13 +106,12 @@ struct AppConfig: Codable, Equatable {
         if let i = servers.firstIndex(where: { $0.id == server.id }) { servers[i] = server }
         else { servers.append(server) }
     }
-    mutating func rememberVideo(_ reference: MediaReference, bookmark: Data? = nil, now: Date = Date()) -> UUID {
+    mutating func rememberVideo(_ reference: MediaReference, bookmark: Data? = nil) -> UUID {
         if let i = videos.firstIndex(where: { $0.reference == reference }) {
-            videos[i].lastPlayed = now
             if let bookmark { videos[i].bookmark = bookmark }
             return videos[i].id
         }
-        let record = VideoRecord(reference: reference, bookmark: bookmark, lastPlayed: now)
+        let record = VideoRecord(reference: reference, bookmark: bookmark)
         videos.append(record)
         return record.id
     }

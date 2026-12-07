@@ -11,11 +11,20 @@ struct PlaybackRequest {
     var resumeAt: Double = 0
     var speed: Double = 1
     var aspect: VideoAspect = .fit
+
+    func makeMedia() -> VLCMedia {
+        let media = VLCMedia(url: url)
+        if let server = smbServer {
+            media.addOption(":smb-user=\(server.login)")
+            media.addOption(":smb-pwd=\(password)")
+            if !server.domain.isEmpty { media.addOption(":smb-domain=\(server.domain)") }
+            media.addOption(":network-caching=1000")
+        }
+        media.addOption(":sub-track=-1")
+        return media
+    }
 }
 
-enum PlaybackStatus: Equatable {
-    case idle, opening, buffering, playing, paused, ended, failed
-}
 
 struct VLCTrack: Identifiable, Equatable {
     let id: Int32
@@ -26,6 +35,11 @@ struct VLCTrack: Identifiable, Equatable {
 @MainActor @Observable
 final class VLCPlayerEngine {
     @ObservationIgnored private let player = VLCMediaPlayer()
+    @ObservationIgnored private var clock = PlaybackClock()
+    @ObservationIgnored private var lastPauseRequest = Date.distantPast
+    @ObservationIgnored private var lastRawTime: Double?
+    @ObservationIgnored private var lastRawFraction: Double?
+    @ObservationIgnored private var usingFraction = false
     @ObservationIgnored private var pendingResume: Double?
     @ObservationIgnored private var pendingSeek: (position: Double, expires: Date)?
     @ObservationIgnored private var openedAt: Date?
@@ -55,7 +69,10 @@ final class VLCPlayerEngine {
     private(set) var errorMessage: String?
 
     var ready: Bool { didStart && status != .failed && status != .idle }
-    var loading: Bool { status == .opening || status == .buffering }
+    var loading: Bool { wantsPlayback && (status == .opening || status == .buffering) }
+    var canToggle: Bool { requestedPlayback && status != .failed }
+    var playedSeconds: Double { clock.playedSeconds }
+    var hasFrame: Bool { ready && player.hasVideoOut && !seeking && status != .ended }
 
     func attach(_ view: UIView) { player.drawable = view }
     func detach(_ view: UIView) {
@@ -64,16 +81,7 @@ final class VLCPlayerEngine {
 
     func open(_ request: PlaybackRequest, audioID: Int32? = nil, subtitleID: Int32 = -1, subtitleDelay: Double = 0) {
         stop()
-        let media = VLCMedia(url: request.url)
-        if let server = request.smbServer {
-            media.addOption(":smb-user=\(server.login)")
-            media.addOption(":smb-pwd=\(request.password)")
-            if !server.domain.isEmpty { media.addOption(":smb-domain=\(server.domain)") }
-            media.addOption(":network-caching=1000")
-        }
-        // Do not let VLC automatically enable an additional subtitle over the two text overlays.
-        // A saved embedded track is selected once the tracks become available.
-        media.addOption(":sub-track=-1")
+        let media = request.makeMedia()
         player.media = media
         desiredAudio = audioID
         desiredSubtitle = subtitleID
@@ -82,6 +90,7 @@ final class VLCPlayerEngine {
         speed = min(3, max(0.25, request.speed.isFinite ? request.speed : 1))
         aspect = request.aspect
         openedAt = Date()
+        clock.reset(at: ProcessInfo.processInfo.systemUptime)
         status = .opening
         requestedPlayback = true
         wantsPlayback = true
@@ -90,86 +99,110 @@ final class VLCPlayerEngine {
 
     /// One sample clock for the timeline, subtitle overlays and interval scheduler.
     func sample() {
-        guard requestedPlayback, status != .failed else { return }
+        guard requestedPlayback, status != .failed, status != .ended else { return }
         let state = player.state
+        let now = Date()
         let length = Double(player.media?.length.intValue ?? 0) / 1000
         if length > 0 && duration != length { duration = length }
         let canSeek = player.isSeekable
         if seekable != canSeek { seekable = canSeek }
+        let nativePlaying = player.isPlaying
+        let raw: PlaybackStatus
         switch state {
-        case .opening: updateStatus(.opening)
-        case .buffering: updateStatus(.buffering)
-        case .playing:
-            if !didStart { didStart = true; player.rate = Float(speed) }
-            updateStatus(.playing)
-        case .paused:
-            if !didStart { didStart = true }
-            updateStatus(.paused)
-        case .ended:
-            updateStatus(.ended)
-            if wantsPlayback { wantsPlayback = false }
+        case .opening: raw = .opening
+        case .buffering: raw = .buffering
+        case .playing: raw = .playing
+        case .paused: raw = .paused
+        case .ended: raw = .ended
         case .stopped:
-            if didStart { updateStatus(.ended); if wantsPlayback { wantsPlayback = false } }
-        case .error:
+            // A stopped event can also arrive from the previous asynchronously closed item.
+            raw = didStart && duration > 0 && position >= max(0, duration - 1) && !nativePlaying ? .ended : .idle
+        case .error: raw = .failed
+        default: raw = .opening
+        }
+        if raw == .failed {
             fail("无法播放此视频。请检查电脑连接、共享权限或视频格式。")
             return
-        default:
-            if player.isPlaying {
-                if !didStart { player.rate = Float(speed) }
-                if !didStart { didStart = true }
-                updateStatus(.playing)
-            }
         }
-        if !didStart, let openedAt, Date().timeIntervalSince(openedAt) > 45 {
+        // The time and fraction are separate native event caches in VLCKit. If only the
+        // fraction is advancing, use its measured timestamp, never wall-clock extrapolation.
+        let rawTime = Double(player.time.intValue) / 1000
+        let fraction = Double(player.position)
+        if let lastRawTime, abs(rawTime - lastRawTime) > 0.001 { usingFraction = false }
+        else if duration > 0, fraction.isFinite, (0...1).contains(fraction),
+                let lastRawFraction, abs(fraction - lastRawFraction) > 0.000001 { usingFraction = true }
+        lastRawTime = rawTime
+        lastRawFraction = fraction
+        let actual: Double? = duration > 0 && fraction.isFinite && (0...1).contains(fraction) &&
+            (usingFraction || (rawTime <= 0 && fraction > 0)) ? duration * fraction : (rawTime >= 0 ? rawTime : nil)
+        let next = clock.observe(raw: raw, nativePlaying: nativePlaying, hasVideo: player.hasVideoOut,
+                                 wantsPlayback: wantsPlayback, time: actual,
+                                 seeking: seeking || pendingResume != nil, rate: speed,
+                                 now: ProcessInfo.processInfo.systemUptime)
+        if clock.started && !didStart {
+            didStart = true
+            if wantsPlayback { player.rate = Float(speed) }
+        }
+        updateStatus(next)
+        if next == .ended { wantsPlayback = false }
+        if !wantsPlayback && next == .paused && nativePlaying && now.timeIntervalSince(lastPauseRequest) >= 0.25 {
+            // A pause requested during opening can precede creation of the native input.
+            player.pause()
+            lastPauseRequest = now
+        }
+        if !didStart, wantsPlayback, let openedAt, now.timeIntervalSince(openedAt) > 45 {
             fail("打开视频超时，请检查电脑和 SMB 连接。")
             return
         }
-        if didStart && Date().timeIntervalSince(lastTrackRefresh) > 0.6 && status != .ended {
+        if didStart && now.timeIntervalSince(lastTrackRefresh) > 0.6 && status != .ended {
             refreshTracks()
             let size = player.videoSize
             if size.width > 0, size.height > 0, size != videoSize { videoSize = size }
             if !appliedAspect && size.width > 0 { applyAspect() }
-            lastTrackRefresh = Date()
+            lastTrackRefresh = now
         }
         if didStart, seekable, duration > 0, let resume = pendingResume {
             pendingResume = nil
-            if resume < duration { seek(to: resume) }
+            if resume < duration { seek(to: resume); return }
         }
-        // VLC exposes a cached playback timestamp. Keep a pending seek latched until it
-        // reaches its target (or times out); a stale B timestamp must not retrigger the loop.
-        let actual = Double(player.time.intValue) / 1000
+        // Never gate real timestamps on the last cached playing event.
         if let pendingSeek {
-            let near = actual >= 0 && abs(actual - pendingSeek.position) <= 0.18
-            if near || Date() >= pendingSeek.expires || status == .ended {
+            let near = actual.map { abs($0 - pendingSeek.position) <= 0.25 } ?? false
+            if near || now >= pendingSeek.expires || status == .ended {
                 self.pendingSeek = nil
                 seeking = false
-                if actual >= 0 && position != actual { position = actual }
+                clock.commanded(at: ProcessInfo.processInfo.systemUptime)
+                if let actual, position != actual { position = actual }
             }
-        } else if didStart && actual >= 0 && status != .ended && position != actual {
+        } else if let actual, status != .ended, position != actual {
             position = actual
         }
-        if status == .ended && duration > 0 && position != duration { position = duration }
+        if status == .ended && duration > 0 { position = duration }
     }
 
     private func updateStatus(_ value: PlaybackStatus) { if status != value { status = value } }
 
     func play() {
-        guard requestedPlayback, status != .failed else { return }
+        guard canToggle else { return }
         if status == .ended {
             pendingResume = nil
             position = 0
             didStart = false
-            openedAt = Date()
-            status = .opening
-        }
+            clock.reset(at: ProcessInfo.processInfo.systemUptime)
+        } else { clock.commanded(at: ProcessInfo.processInfo.systemUptime) }
+        openedAt = Date()
+        updateStatus(didStart ? .buffering : .opening)
         wantsPlayback = true
         player.play()
-        player.rate = Float(speed)
+        if didStart { player.rate = Float(speed) }
     }
     func pause() {
-        guard ready, status != .ended else { return }
+        guard canToggle, status != .ended else { return }
         wantsPlayback = false
         player.pause()
+        lastPauseRequest = Date()
+        clock.commanded(at: ProcessInfo.processInfo.systemUptime)
+        updateStatus(.paused)
     }
     func toggle() { wantsPlayback ? pause() : play() }
 
@@ -177,6 +210,7 @@ final class VLCPlayerEngine {
         guard ready, seekable, seconds.isFinite, status != .ended else { return }
         let upper = duration > 0 ? duration : Double(Int32.max) / 1000
         let target = min(upper, max(0, seconds))
+        clock.commanded(at: ProcessInfo.processInfo.systemUptime)
         player.time = VLCTime(int: Int32(clamping: Int64((target * 1000).rounded())))
         position = target
         seeking = true
@@ -246,6 +280,19 @@ final class VLCPlayerEngine {
             return id < 0 ? nil : VLCTrack(id: id, name: name)
         }
     }
+    func captureFrame() async throws -> UIImage {
+        guard hasFrame else { throw AppFailure("当前没有可以设为封面的画面。") }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let width: Int32 = videoSize.width >= videoSize.height ? 480 : 0
+        let height: Int32 = width == 0 ? 480 : 0
+        guard SPCaptureVideoFrame(player, url.path, width, height) else { throw AppFailure("VLC 未能截取当前画面。") }
+        for _ in 0..<30 {
+            if let image = UIImage(contentsOfFile: url.path) { return image }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw AppFailure("截取视频画面超时。")
+    }
     func stop() {
         requestedPlayback = false
         player.stop()
@@ -257,6 +304,11 @@ final class VLCPlayerEngine {
         seeking = false
         wantsPlayback = false
         didStart = false
+        clock.reset(at: ProcessInfo.processInfo.systemUptime)
+        lastRawTime = nil
+        lastRawFraction = nil
+        usingFraction = false
+        lastPauseRequest = .distantPast
         pendingResume = nil
         pendingSeek = nil
         openedAt = nil

@@ -91,7 +91,7 @@ struct TransportControls: View {
             } label: {
                 Image(systemName: session.engine.wantsPlayback ? "pause.fill" : "play.fill")
                     .font(.system(size: 36, weight: .medium)).frame(width: 70, height: 70)
-            }.disabled(!session.engine.ready && !session.queueFinished).accessibilityLabel(session.engine.wantsPlayback ? "暂停" : "播放")
+            }.disabled(!session.engine.canToggle && !session.queueFinished).accessibilityLabel(session.engine.wantsPlayback ? "暂停" : "播放")
             Button {
                 session.jump(Double(interval)); onActivity()
             } label: {

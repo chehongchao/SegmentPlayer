@@ -40,6 +40,9 @@ enum ConfigBackup {
         for video in config.videos {
             guard validRemote(video.reference), MediaKind.classify(video.reference.name) == .video,
                   video.position.isFinite, video.position >= 0, video.duration.isFinite, video.duration >= 0,
+                  video.coverTime.map({ $0.isFinite && $0 >= 0 && $0 <= Double(Int32.max) / 1000 }) ?? true,
+                  video.fileSize.map({ $0 >= 0 }) ?? true,
+                  video.completedAt == nil || video.isWatched,
                   video.nextSegmentNumber > 0, video.nextSegmentNumber < Int.max,
                   unique(video.segments.map(\.number)),
                   video.segments.allSatisfy({ $0.isValid && $0.number < Int.max && ($0.collectionID.map(collectionIDs.contains) ?? true) }),
