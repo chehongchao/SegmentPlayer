@@ -61,7 +61,7 @@ struct SettingsView: View {
                     }
                 }
                 Section("关于") {
-                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.1")
+                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.2")
                     LabeledContent("视频内核", value: "VLC")
                 }
             }

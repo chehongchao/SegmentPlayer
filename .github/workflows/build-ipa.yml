@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      VERSION: 2.0.1
+      VERSION: 2.0.2
     steps:
       - uses: actions/checkout@v4
       - name: Show build tools
@@ -65,17 +65,33 @@ jobs:
       - name: Package IPA
         run: |
           set -euo pipefail
-          APP="$RUNNER_TEMP/SegmentBuild/Build/Products/Release-iphoneos/SegmentPlayer.app"
+          PRODUCTS="$RUNNER_TEMP/SegmentBuild/Build/Products/Release-iphoneos"
+          APP="$PRODUCTS/SegmentPlayer.app"
           test -f "$APP/SegmentPlayer"
-          /usr/bin/lipo "$APP/SegmentPlayer" -verify_arch arm64
           /usr/libexec/PlistBuddy -c 'Print MinimumOSVersion' "$APP/Info.plist"
-          /usr/bin/otool -L "$APP/SegmentPlayer"
-          # Ensure every direct @rpath framework or dylib actually exists in the bundle.
-          while IFS= read -r dependency; do
-            relative="${dependency#@rpath/}"
-            if [[ "$relative" == libswift* ]]; then continue; fi
-            test -f "$APP/Frameworks/$relative" || { echo "Missing runtime dependency: $dependency"; exit 1; }
-          done < <(/usr/bin/otool -L "$APP/SegmentPlayer" | awk '$1 ~ /^@rpath\// {print $1}')
+
+          # SwiftPM links AMSMB2 dynamically, but this project does not embed it.
+          # Copy the complete device framework from the same Xcode build products.
+          SMB_FRAMEWORK="$PRODUCTS/PackageFrameworks/AMSMB2.framework"
+          test -f "$SMB_FRAMEWORK/AMSMB2"
+          test -f "$SMB_FRAMEWORK/Info.plist"
+          mkdir -p "$APP/Frameworks"
+          ditto "$SMB_FRAMEWORK" "$APP/Frameworks/AMSMB2.framework"
+
+          # Check the app and both embedded frameworks, including their dependencies.
+          for binary in "$APP/SegmentPlayer" \
+                        "$APP/Frameworks/MobileVLCKit.framework/MobileVLCKit" \
+                        "$APP/Frameworks/AMSMB2.framework/AMSMB2"; do
+            test -f "$binary"
+            /usr/bin/lipo "$binary" -verify_arch arm64
+            dependencies="$(/usr/bin/otool -L "$binary")"
+            printf '%s\n' "$dependencies"
+            while IFS= read -r dependency; do
+              relative="${dependency#@rpath/}"
+              if [[ "$relative" == libswift* ]]; then continue; fi
+              test -f "$APP/Frameworks/$relative" || { echo "Missing runtime dependency: $dependency (required by $binary)"; exit 1; }
+            done < <(printf '%s\n' "$dependencies" | awk '$1 ~ /^@rpath\// {print $1}')
+          done
           mkdir -p "$RUNNER_TEMP/ipa/Payload" dist
           ditto "$APP" "$RUNNER_TEMP/ipa/Payload/SegmentPlayer.app"
           IPA="SegmentPlayer-${VERSION}-unsigned.ipa"

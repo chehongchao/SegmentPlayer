@@ -1,4 +1,4 @@
-# SegmentPlayer · v2.0.1
+# SegmentPlayer · v2.0.2
 
 面向 iPhone / iPad 的个人媒体播放器，通过 SMB 连接 Windows 电脑。最低系统 iOS 17.0，使用 SwiftUI、Observation 和 MobileVLCKit；构建使用 GitHub Actions。包含 SMB 资源浏览、视频播放、图片浏览、字幕、跨视频精选队列及完整配置备份。
 
@@ -82,10 +82,10 @@ Tests/
 
 ## GitHub 构建
 
-Windows 上将本次交付的 `SegmentPlayer-v2.0.1.zip` 与独立脚本 `push_v2.0.1.py` 放在同一目录（无需解压），在该目录执行：
+Windows 上将本次交付的 `SegmentPlayer-v2.0.2.zip` 与独立脚本 `push_v2.0.2.py` 放在同一目录（无需解压），在该目录执行：
 
 ```powershell
-python push_v2.0.1.py
+python push_v2.0.2.py
 ```
 
 脚本使用电脑已配置的 Git 登录凭据和提交身份，克隆 `https://github.com/chehongchao/SegmentPlayer.git` 的 `main` 分支到临时目录，完整替换项目源码、工程、测试和当前构建工作流，保留其他无关仓库文件及 Git 历史，自动提交并普通推送。没有变更时不会重复提交。成功后清理临时目录；失败时保留目录并显示错误。脚本独立于项目，不提交进仓库，也不需要证书、密码或 Token。如果 Git 尚未配置，请先完成 Git 登录及 `user.name`、`user.email` 的设置。推送需要仓库写权限与修改 Actions workflow 的权限。
@@ -94,7 +94,7 @@ python push_v2.0.1.py
 
 工作流 `Build unsigned IPA` 自动运行，也可从 Actions 手动运行。它执行核心测试，使用 CocoaPods 获取固定版本 MobileVLCKit 3.7.5，使用 Swift Package Manager 获取 AMSMB2 4.0.3，然后通过 `SegmentPlayer.xcworkspace` 编译 Release iOS arm64 应用（禁用签名），检查运行时框架引用，打包 IPA 和 SHA256 文件并上传 Artifacts。
 
-构建成功后，Artifacts 中的 `SegmentPlayer-2.0.1-unsigned-IPA` 包含 `SegmentPlayer-2.0.1-unsigned.ipa`。签名工具需要正确签名应用及其中的第三方动态框架。构建不上传任何证书或密码。
+构建成功后，Artifacts 中的 `SegmentPlayer-2.0.2-unsigned-IPA` 包含 `SegmentPlayer-2.0.2-unsigned.ipa`。打包时将 SwiftPM 生成的 AMSMB2.framework 嵌入 App，与 CocoaPods 嵌入的 MobileVLCKit 一同检查 ARM64 架构及动态依赖。签名工具需要正确签名应用及其中的第三方动态框架。构建不上传任何证书或密码。
 
 如需在 macOS 本地构建，先在项目根目录执行 `pod install`，再打开生成的 `SegmentPlayer.xcworkspace`。
 
