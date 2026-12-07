@@ -17,7 +17,7 @@ swiftc -swift-version 5 \
   SegmentPlayer/Subtitles/SubtitleTrack.swift \
   SegmentPlayer/Subtitles/SubtitleParser.swift \
   SegmentPlayer/Player/PlaybackClock.swift \
-  SegmentPlayer/Browser/WatchGroups.swift \
+  SegmentPlayer/Browser/WatchPresentation.swift \
   SegmentPlayer/Browser/VideoCoverKey.swift \
   Tests/main.swift -o "$work/segment-tests"
 "$work/segment-tests"

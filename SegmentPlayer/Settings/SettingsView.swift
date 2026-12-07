@@ -32,6 +32,29 @@ struct SettingsView: View {
                     Toggle("自动隐藏控制栏", isOn: Binding(get: { store.config.settings.autoHideControls }, set: { value in
                         store.update { $0.settings.autoHideControls = value }
                     }))
+                    Picker("自动隐藏时间", selection: Binding(get: { store.config.settings.hideDelay }, set: { value in
+                        store.update { $0.settings.controlHideSeconds = value }
+                    })) {
+                        ForEach([2, 3, 5, 8, 10, 15], id: \.self) { Text("\($0) 秒").tag($0) }
+                    }.disabled(!store.config.settings.autoHideControls)
+                    Toggle("触感反馈", isOn: Binding(get: { store.config.settings.hapticsEnabled }, set: { value in
+                        store.update { $0.settings.hapticFeedback = value }
+                    }))
+                }
+                Section {
+                    Picker("网络缓存", selection: Binding(get: { store.config.settings.cacheSeconds }, set: { value in
+                        store.update { $0.settings.networkCacheSeconds = value }
+                    })) {
+                        ForEach([1, 2, 3, 5, 8, 10, 15, 20, 30], id: \.self) { Text("\($0) 秒").tag($0) }
+                    }
+                    Toggle("显示读取速率", isOn: Binding(get: { store.config.settings.networkSpeedEnabled }, set: { value in
+                        store.update { $0.settings.showNetworkSpeed = value }
+                    }))
+                    Toggle("显示缓冲状态", isOn: Binding(get: { store.config.settings.bufferStatusEnabled }, set: { value in
+                        store.update { $0.settings.showBufferStatus = value }
+                    }))
+                } header: { Text("网络播放") } footer: {
+                    Text("缓存秒数是 VLC 的预加载目标，重新打开视频后生效。较长缓存可能增加首次打开及拖动定位时间。读取速率来自 VLC 输入统计，不代表已缓存时长。")
                 }
                 Section("文件与图片") {
                     Picker("目录显示方式", selection: Binding(get: { store.config.settings.browserLayout }, set: { value in
@@ -63,14 +86,16 @@ struct SettingsView: View {
                 }
                 Section("视频封面") {
                     Button("清除视频封面缓存", systemImage: "photo.stack") {
-                        do { try app.coverLoader.clear(); cacheMessage = "视频封面缓存已清除"; cacheCleared = true }
-                        catch { cacheMessage = error.localizedDescription; cacheCleared = true }
+                        Task {
+                            do { try await app.coverLoader.clear(); cacheMessage = "视频封面缓存已清除"; cacheCleared = true }
+                            catch { cacheMessage = error.localizedDescription; cacheCleared = true }
+                        }
                     }
                     Text("只清除缓存图片；观看记录、精选片段及自定义封面时间点仍会保留。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于") {
-                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0")
+                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0")
                     LabeledContent("视频内核", value: "VLC")
                 }
             }

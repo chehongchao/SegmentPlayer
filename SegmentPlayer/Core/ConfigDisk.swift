@@ -29,3 +29,21 @@ struct ConfigDisk {
         try encoder.encode(value).write(to: directory.appendingPathComponent(name), options: .atomic)
     }
 }
+
+/// Ordered atomic snapshots. The caller owns the in-memory state; encoding and disk I/O
+/// run on one utility queue. A confirmed restore is a barrier behind previous writes.
+final class ConfigWriter {
+    private let disk: ConfigDisk
+    private let queue = DispatchQueue(label: "SegmentPlayer.config", qos: .utility)
+    init(disk: ConfigDisk) { self.disk = disk }
+    func submit(_ config: AppConfig, completion: @escaping (Error?) -> Void) {
+        queue.async { [disk] in
+            do { try disk.saveConfig(config); completion(nil) }
+            catch { completion(error) }
+        }
+    }
+    func restore(_ config: AppConfig) throws {
+        try queue.sync { try disk.saveConfig(config) }
+    }
+    func flush() { queue.sync {} }
+}

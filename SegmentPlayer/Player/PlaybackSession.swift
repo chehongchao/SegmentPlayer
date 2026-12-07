@@ -191,14 +191,14 @@ final class PlaybackSession: Identifiable {
     }
 
     func markA() {
-        guard engine.ready, engine.duration > 0 else { return }
+        guard engine.ready, engine.duration > 0 else { errorMessage = "视频尚未就绪，无法标记区间。"; return }
         stopLoop()
         let time = min(engine.duration, max(0, engine.position))
         abStart = time
         if let abEnd, abEnd <= time { self.abEnd = nil }
     }
     func markB() {
-        guard engine.ready, engine.duration > 0 else { return }
+        guard engine.ready, engine.duration > 0 else { errorMessage = "视频尚未就绪，无法标记区间。"; return }
         let time = min(engine.duration, max(0, engine.position))
         guard let abStart, time - abStart >= 0.2 - 0.000001 else {
             errorMessage = "请先设置 A 点，B 点至少在 A 点之后 0.2 秒。"
@@ -361,16 +361,22 @@ final class PlaybackSession: Identifiable {
             if duration > 0 { $0.duration = duration }
         }
         guard let updated = next.videos.first(where: { $0.id == videoID }) else { throw AppFailure("视频记录已不存在。") }
-        try coverLoader.saveSnapshot(image, key: VideoCoverKey(item: updated.mediaItem, record: updated))
-        try store.replace(next)
+        try await coverLoader.saveSnapshot(image, key: VideoCoverKey(item: updated.mediaItem, record: updated))
+        guard !closed, mediaRevision == token else { throw CancellationError() }
+        // The disk write suspended; merge only the cover into the latest live configuration.
+        store.update { $0.updateVideo(videoID) { $0.coverTime = updated.coverTime; $0.coverRevision = updated.coverRevision; $0.duration = updated.duration } }
     }
-    func close() {
+    func beginClose() {
         guard !closed else { return }
-        closed = true
-        subtitles.close()
         checkpoint()
-        engine.stop()
+        closed = true
         started = false
+        subtitles.close()
+        engine.beginShutdown()
+    }
+    func finishClose() async {
+        beginClose()
+        await engine.finishShutdown()
         if let localAccess { localAccess.stopAccessingSecurityScopedResource() }
         localAccess = nil
     }

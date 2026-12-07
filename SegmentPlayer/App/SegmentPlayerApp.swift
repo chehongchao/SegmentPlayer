@@ -30,7 +30,7 @@ private struct RootView: View {
             SettingsView(app: app).tabItem { Label("设置", systemImage: "gearshape") }
         }
         .fullScreenCover(item: Binding(get: { app.presentation }, set: { if $0 == nil { app.closeMedia() } }),
-                         onDismiss: { app.closeMedia(); OrientationController.apply(.portrait) }) { media in
+                         onDismiss: { if app.presentation == nil { OrientationController.apply(.portrait) } }) { media in
             switch media {
             case .video(let session): PlayerView(session: session, close: { app.closeMedia() })
             case .images(let gallery): ImageBrowserView(app: app, gallery: gallery, close: { app.closeMedia() })

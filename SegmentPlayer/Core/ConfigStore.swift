@@ -8,12 +8,16 @@ final class ConfigStore {
     var errorMessage: String?
     private(set) var restoreRevision = UUID()
     @ObservationIgnored private let disk: ConfigDisk
+    @ObservationIgnored private let writer: ConfigWriter
+    @ObservationIgnored private var writeGeneration = 0
     @ObservationIgnored private var credentials: [UUID: String] = [:]
     @ObservationIgnored private var configReadable = true
     @ObservationIgnored private var credentialsReadable = true
 
     init(directory: URL? = nil) {
-        disk = ConfigDisk(directory: directory)
+        let disk = ConfigDisk(directory: directory)
+        self.disk = disk
+        writer = ConfigWriter(disk: disk)
         do { config = try disk.loadConfig() }
         catch {
             configReadable = false
@@ -64,8 +68,16 @@ final class ConfigStore {
 
     func replace(_ next: AppConfig) throws {
         guard configReadable else { throw AppFailure("原配置无法读取，未覆盖原文件。") }
-        try disk.saveConfig(next)
         config = next
+        writeGeneration += 1
+        let generation = writeGeneration
+        writer.submit(next) { [weak self] error in
+            guard let error else { return }
+            Task { @MainActor in
+                guard let self, self.writeGeneration == generation else { return }
+                self.errorMessage = "保存配置失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     func exportBackup() throws -> Data {
@@ -83,7 +95,8 @@ final class ConfigStore {
                 next.videos[i].bookmark = config.video(next.videos[i].reference)?.bookmark
             }
         }
-        try disk.saveConfig(next)
+        try writer.restore(next)
+        writeGeneration += 1
         config = next
         configReadable = true
         errorMessage = nil

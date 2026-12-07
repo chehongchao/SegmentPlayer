@@ -20,6 +20,7 @@ final class AppState {
     let coverLoader = VideoCoverLoader()
     private(set) var presentation: MediaPresentation?
     var errorMessage: String?
+    @ObservationIgnored private var retiringCount = 0
 
     func client(for id: UUID) throws -> SMBClient {
         guard let server = store.config.server(id) else { throw AppFailure("找不到此服务器，请重新添加。") }
@@ -84,7 +85,7 @@ final class AppState {
         case let .smb(serverID, share, path):
             let client = try client(for: serverID)
             let url = try client.server.mediaURL(share: share, path: path)
-            return (PlaybackRequest(url: url, smbServer: client.server, password: client.password), nil)
+            return (PlaybackRequest(url: url, smbServer: client.server, password: client.password, cacheSeconds: store.config.settings.cacheSeconds), nil)
         case .local:
             guard let bookmark = store.config.video(reference)?.bookmark else { throw AppFailure("本地视频需要重新关联。") }
             var stale = false
@@ -132,7 +133,7 @@ final class AppState {
             let record = try store.rememberVideo(reference, item: item)
             return PreparedPlayback(record: record,
                 request: PlaybackRequest(url: url, smbServer: client.server, password: client.password,
-                    resumeAt: fromStart ? 0 : record.position, speed: store.config.settings.playbackSpeed, aspect: store.config.settings.aspect))
+                    resumeAt: fromStart ? 0 : record.position, speed: store.config.settings.playbackSpeed, aspect: store.config.settings.aspect, cacheSeconds: store.config.settings.cacheSeconds))
         case .local:
             guard let bookmark = store.config.video(reference)?.bookmark else { throw AppFailure("请在最近播放或精选片段的菜单中重新关联本地视频。") }
             var stale = false
@@ -177,8 +178,16 @@ final class AppState {
     }
 
     func closeMedia() {
-        if case .video(let session)? = presentation { session.close() }
+        guard let current = presentation else { return }
         presentation = nil
-        coverLoader.setSuspended(false)
+        if case .video(let session) = current {
+            retiringCount += 1
+            session.beginClose()
+            Task { @MainActor in
+                await session.finishClose()
+                retiringCount -= 1
+                if presentation == nil && retiringCount == 0 { coverLoader.setSuspended(false) }
+            }
+        } else if retiringCount == 0 { coverLoader.setSuspended(false) }
     }
 }

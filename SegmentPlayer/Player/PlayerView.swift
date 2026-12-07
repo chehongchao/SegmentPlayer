@@ -12,9 +12,10 @@ struct PlayerView: View {
     @State private var feedbackUntil = Date.distantPast
     @State private var volume = PlayerVolume()
     @State private var panel: PlayerPanel?
+    @State private var closing = false
     private var engine: VLCPlayerEngine { session.engine }
     private enum PlayerPanel: String, Identifiable {
-        case subtitles, interval, segments, queue
+        case subtitles, interval, segments, queue, speed, ab, options
         var id: Self { self }
     }
 
@@ -25,93 +26,97 @@ struct PlayerView: View {
             let rect = videoRect(in: size)
             ZStack {
                 Color.black.ignoresSafeArea()
-                // This representable is never conditionally replaced when the device rotates.
                 VLCVideoSurface(engine: engine)
                     .frame(width: rect.width, height: rect.height)
                     .position(x: rect.midX, y: rect.midY)
+                    .allowsHitTesting(false)
                 SubtitleOverlay(subtitles: session.subtitles, engine: engine,
-                                videoRect: rect.intersection(CGRect(origin: .zero, size: size)))
-                PlayerGestureLayer(session: session, size: size, volume: volume,
-                                   onTap: toggleControls, onActivity: touch,
-                                   onDragging: setInteracting, onFeedback: showFeedback)
-                if controlsVisible {
-                    controlChrome(landscape: landscape)
-                        .transition(.opacity)
-                    if (engine.canToggle || session.queueFinished) && engine.errorMessage == nil {
-                        TransportControls(session: session, onActivity: touch)
-                            .position(x: size.width / 2, y: size.height / 2)
-                    }
+                    videoRect: rect.intersection(CGRect(origin: .zero, size: size)))
+                    .allowsHitTesting(false)
+                PlayerGestureLayer(session: session, volume: volume, controlsVisible: controlsVisible,
+                    onTap: toggleControls, onActivity: touch, onDragging: setInteracting, onFeedback: showFeedback)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if controlsVisible && engine.errorMessage == nil {
+                    // A fixed-size sibling: no full-screen stack or transparent button overlay.
+                    TransportControls(session: session, onToggle: togglePlayback, onJump: jump)
+                        .fixedSize()
                 }
-                if engine.loading {
-                    // Keep transport controls usable while the network input opens/buffers.
+                if engine.loading || engine.seeking {
                     HStack(spacing: 8) {
                         ProgressView().tint(.white)
-                        Text(engine.status == .opening ? "正在打开…" : "缓冲中…").font(.caption)
+                        Text(engine.seeking ? "正在定位…" : engine.status == .opening ? "正在打开…" : "缓冲中…").font(.caption)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.black.opacity(0.75), in: Capsule())
-                    .position(x: size.width / 2, y: max(44, size.height / 2 - (controlsVisible ? 70 : 0)))
+                    .position(x: size.width / 2, y: max(44, size.height / 2 - 70))
                     .allowsHitTesting(false)
                 }
                 if let message = engine.errorMessage {
                     VStack(spacing: 14) {
                         Image(systemName: "exclamationmark.circle").font(.largeTitle)
                         Text(message).multilineTextAlignment(.center).font(.subheadline)
-                        Button("返回", action: close).buttonStyle(.bordered)
+                        Button("返回", action: exitPlayer).buttonStyle(.bordered)
                     }.padding(24).background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
                 }
                 if let feedback {
-                    VStack(spacing: 8) {
-                        Image(systemName: feedback.icon).font(.title2)
-                        Text(feedback.text).font(.headline.monospacedDigit())
-                    }.padding(18).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
+                    Label(feedback.text, systemImage: feedback.icon)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .padding(12).background(.black.opacity(0.85), in: Capsule())
+                        .position(x: size.width / 2, y: max(56, size.height / 2 - 116))
                         .allowsHitTesting(false)
                 }
                 VolumeHost(controller: volume).frame(width: 44, height: 20)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
             .clipped()
+            // Intrinsic-height overlays leave the middle of the screen to UIKit gestures.
+            .overlay(alignment: .topLeading) { topBar }
+            .overlay(alignment: .bottom) {
+                if controlsVisible { bottomBar(landscape: landscape) }
+            }
         }
         .background(.black)
         .preferredColorScheme(.dark)
         .foregroundStyle(.white)
-        .statusBarHidden(!controlsVisible)
+        // Keep geometry stable when the controls are toggled.
+        .statusBarHidden(true)
         .sheet(item: $panel, onDismiss: touch) { value in
             switch value {
             case .subtitles: SubtitleSettingsView(session: session)
             case .interval: SegmentEditorView(session: session)
             case .segments: CurrentSegmentsView(session: session)
             case .queue: SegmentQueueView(session: session)
+            case .speed: actionSheet(title: "播放速度") { speedActions }
+            case .ab: actionSheet(title: "A-B 区间") { abActions }
+            case .options: actionSheet(title: "播放设置") { moreActions }
             }
         }
         .alert("提示", isPresented: Binding(get: { session.errorMessage != nil }, set: { if !$0 { session.errorMessage = nil } })) {
-            Button("好", role: .cancel) { session.errorMessage = nil }
+            Button("好", role: .cancel) { session.errorMessage = nil; touch() }
         } message: { Text(session.errorMessage ?? "") }
         .task {
             session.start()
             UIApplication.shared.isIdleTimerDisabled = true
             await Task.yield()
-            applyOrientation()
-            while !Task.isCancelled {
+            if !Task.isCancelled { applyOrientation() }
+            while !Task.isCancelled && !closing {
                 session.tick()
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
             }
         }
-        .task(id: session.mediaRevision) {
-            let subtitles = session.subtitles
-            await subtitles.discover()
-        }
+        .task(id: session.mediaRevision) { await session.subtitles.discover() }
         .onChange(of: session.mediaRevision) { _, _ in
             if panel != .queue { panel = nil }
             touch()
         }
         .task {
-            // UI auto-hide is slower than the video clock and never invalidates the video surface.
-            while !Task.isCancelled {
+            while !Task.isCancelled && !closing {
                 if !interacting, feedback != nil, Date() >= feedbackUntil { feedback = nil }
-                if controlsVisible, session.preferences.autoHideControls, engine.status == .playing,
-                   panel == nil, !interacting, Date().timeIntervalSince(activity) >= 3.5 {
-                    withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = false }
+                if controlsVisible, session.preferences.autoHideControls,
+                   engine.status == .playing, engine.wantsPlayback, !engine.seeking,
+                   panel == nil, session.errorMessage == nil, !interacting,
+                   Date().timeIntervalSince(activity) >= Double(session.preferences.hideDelay) {
+                    controlsVisible = false
                 }
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { break }
             }
@@ -125,10 +130,11 @@ struct PlayerView: View {
             if !playing { touch() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { applyOrientation() }
+            if phase == .active { if !closing { applyOrientation() } }
             else { session.checkpoint() }
         }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        .accessibilityAction(named: Text("显示播放控制")) { touch() }
     }
 
     private func videoRect(in size: CGSize) -> CGRect {
@@ -140,144 +146,191 @@ struct PlayerView: View {
         return CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height)
     }
 
-    private func controlChrome(landscape: Bool) -> some View {
-        VStack(spacing: 0) {
+    @ViewBuilder private var topBar: some View {
+        if controlsVisible {
             HStack(spacing: 4) {
-                MediaIconButton(icon: "chevron.down", title: "关闭播放器", action: close)
+                MediaIconButton(icon: "chevron.down", title: "关闭播放器", action: exitPlayer)
                 Text(session.record.reference.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Menu {
-                    Button("将当前画面设为封面", systemImage: "photo.badge.plus") {
-                        touch()
-                        Task {
-                            do {
-                                try await session.setCurrentCover()
-                                showFeedback(GestureFeedback(icon: "checkmark.circle", text: "已设为视频封面"))
-                            } catch is CancellationError {} catch { session.errorMessage = error.localizedDescription }
-                        }
-                    }.disabled(!engine.hasFrame || session.savingCover)
-                    Section("画面比例") {
-                        ForEach(VideoAspect.allCases) { aspect in
-                            Button { session.setAspect(aspect); touch() } label: {
-                                if engine.aspect == aspect { Label(aspect.title, systemImage: "checkmark") } else { Text(aspect.title) }
-                            }
-                        }
-                    }
-                    if !engine.audioTracks.isEmpty {
-                        Section("音轨") {
-                            ForEach(engine.audioTracks) { track in
-                                Button { session.selectAudio(track.id); touch() } label: {
-                                    if engine.audioID == track.id { Label(track.name, systemImage: "checkmark") } else { Text(track.name) }
-                                }
-                            }
-                        }
-                    }
-                    Section("屏幕方向") {
-                        ForEach(PlayerOrientation.allCases) { direction in
-                            Button { session.setOrientation(direction); touch() } label: {
-                                if session.orientation == direction { Label(direction.title, systemImage: "checkmark") } else { Text(direction.title) }
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis").font(.title3).frame(width: 44, height: 44)
-                }.accessibilityLabel("更多播放设置")
-            }
-            .padding(.horizontal, 8)
-            .background(alignment: .top) {
-                LinearGradient(colors: [.black.opacity(0.8), .clear], startPoint: .top, endPoint: .bottom)
-                    .padding(.bottom, -24).allowsHitTesting(false)
-            }
-            Spacer(minLength: 0).allowsHitTesting(false)
-            VStack(spacing: 3) {
-                if session.queue != nil || session.loop.range != nil {
-                    HStack(spacing: 6) {
-                        Image(systemName: "repeat").foregroundStyle(.blue)
-                        Text(session.activeSegmentName ?? "A-B 循环").lineLimit(1)
-                        if let queue = session.queue {
-                            Text("\(queue.index + 1)/\(queue.count) · \(min(session.loop.completed + 1, queue.current.segment.repeats))/\(queue.current.segment.repeats) 次")
-                                .foregroundStyle(.white.opacity(0.7)).layoutPriority(1)
-                            Button { session.nextQueueItem(); touch() } label: { Image(systemName: "forward.end.fill") }.accessibilityLabel("下一片段")
-                        } else {
-                            Text("第 \(session.loop.completed + 1) 次").foregroundStyle(.white.opacity(0.7)).layoutPriority(1)
-                        }
-                        Spacer(minLength: 4)
-                        Button("结束") { session.stopLoop(); touch() }.font(.caption.weight(.medium)).foregroundStyle(.blue)
-                    }.font(.caption).padding(.top, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading).allowsHitTesting(false)
+                MediaIconButton(icon: "ellipsis", title: "更多播放设置") { open(.options) }
+            }.padding(.horizontal, 8)
+                .background(alignment: .top) {
+                    LinearGradient(colors: [.black.opacity(0.8), .clear], startPoint: .top, endPoint: .bottom)
+                        .padding(.bottom, -16).allowsHitTesting(false)
                 }
-                if session.queueFinished {
-                    Label("精选队列播放完成", systemImage: "checkmark.circle")
-                        .font(.caption).foregroundStyle(.white.opacity(0.8))
+        } else {
+            // Always reachable, even if a video tap or state event is lost.
+            MediaIconButton(icon: "chevron.down", title: "关闭播放器", action: exitPlayer)
+                .background(.black.opacity(0.42), in: Circle()).padding(8)
+        }
+    }
+
+    private func bottomBar(landscape: Bool) -> some View {
+        VStack(spacing: 3) {
+            if session.queue != nil || session.loop.range != nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "repeat").foregroundStyle(.blue)
+                    Text(session.activeSegmentName ?? "A-B 循环").lineLimit(1)
+                    if let queue = session.queue {
+                        Text("\(queue.index + 1)/\(queue.count) · \(min(session.loop.completed + 1, queue.current.segment.repeats))/\(queue.current.segment.repeats) 次")
+                            .foregroundStyle(.white.opacity(0.7)).layoutPriority(1)
+                        MediaIconButton(icon: "forward.end.fill", title: "下一片段") {
+                            acknowledge("下一片段", icon: "forward.end.fill"); session.nextQueueItem()
+                        }
+                    } else { Text("第 \(session.loop.completed + 1) 次").foregroundStyle(.white.opacity(0.7)) }
+                    Spacer(minLength: 4)
+                    Button("结束") { session.stopLoop(); acknowledge("已停止循环", icon: "stop.circle") }
+                        .frame(minWidth: 44, minHeight: 44).buttonStyle(MediaPressStyle()).foregroundStyle(.blue)
+                }.font(.caption)
+            }
+            if session.queueFinished { Label("精选队列播放完成", systemImage: "checkmark.circle").font(.caption) }
+            NetworkPlaybackStatus(session: session)
+            PlaybackTimeline(session: session, onActivity: touch, onDragging: setInteracting, onFeedback: { value in
+                acknowledge(value.text, icon: value.icon)
+            })
+            HStack(spacing: 0) {
+                MediaIconButton(icon: engine.wantsPlayback ? "pause.fill" : "play.fill", title: engine.wantsPlayback ? "暂停" : "播放", action: togglePlayback)
+                Spacer(minLength: 0)
+                Button { open(.speed) } label: {
+                    Text(rateLabel(engine.speed)).font(.subheadline.weight(.semibold)).frame(width: 44, height: 44).contentShape(Rectangle())
+                }.buttonStyle(MediaPressStyle()).accessibilityLabel("播放速度")
+                Spacer(minLength: 0)
+                MediaIconButton(icon: "captions.bubble", title: "字幕", highlighted: session.subtitles.hasVisibleTracks) { open(.subtitles) }
+                Spacer(minLength: 0)
+                MediaIconButton(icon: "repeat", title: "A-B 区间", highlighted: session.loop.range != nil || session.abStart != nil) { open(.ab) }
+                Spacer(minLength: 0)
+                MediaIconButton(icon: "bookmark", title: "收藏当前区间") { openInterval() }
+                Spacer(minLength: 0)
+                MediaIconButton(icon: "list.bullet", title: "精选列表") { open(session.queue == nil ? .segments : .queue) }
+                Spacer(minLength: 0)
+                MediaIconButton(icon: landscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", title: landscape ? "切换竖屏" : "切换横屏") {
+                    changeOrientation(landscape ? .portrait : .landscape)
                 }
-                PlaybackTimeline(session: session, onActivity: touch, onDragging: setInteracting)
-                HStack(spacing: landscape ? 12 : 0) {
-                    MediaIconButton(icon: engine.wantsPlayback ? "pause.fill" : "play.fill", title: engine.wantsPlayback ? "暂停" : "播放") {
-                        session.togglePlayback(); touch()
-                    }.disabled(!engine.canToggle && !session.queueFinished)
-                    Spacer(minLength: 0)
-                    Menu {
-                        ForEach([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3], id: \.self) { speed in
-                            Button { session.setSpeed(speed); touch() } label: {
-                                if engine.speed == speed { Label(rateLabel(speed), systemImage: "checkmark") } else { Text(rateLabel(speed)) }
-                            }
-                        }
-                    } label: { Text(rateLabel(engine.speed)).font(.subheadline.weight(.semibold)).frame(minWidth: 46, minHeight: 44) }
-                    Spacer(minLength: 0)
-                    MediaIconButton(icon: "captions.bubble", title: "字幕", highlighted: session.subtitles.hasVisibleTracks) { panel = .subtitles; touch() }
-                    Spacer(minLength: 0)
-                    Menu {
-                        Button("标记 A 点", systemImage: "a.circle") { session.markA(); touch() }
-                        Button("标记 B 点", systemImage: "b.circle") { session.markB(); touch() }
-                        Button("编辑区间", systemImage: "slider.horizontal.3") { panel = .interval; touch() }
-                        if session.loop.range != nil {
-                            Button("停止循环", systemImage: "stop.circle") { session.stopLoop(); touch() }
-                        } else {
-                            Button("开始循环", systemImage: "repeat") {
-                                do { try session.startLoop() } catch { session.errorMessage = error.localizedDescription }; touch()
-                            }.disabled(session.activeRange == nil)
-                        }
-                        Button("清除区间", systemImage: "xmark.circle", role: .destructive) { session.clearRange(); touch() }
-                    } label: {
-                        Image(systemName: "repeat").font(.system(size: 21, weight: .medium))
-                            .foregroundStyle(session.loop.range != nil || session.abStart != nil ? Color.blue : Color.white)
-                            .frame(minWidth: 44, minHeight: 44)
-                    }.accessibilityLabel("A-B 区间").disabled(!engine.seekable || engine.duration <= 0)
-                    Spacer(minLength: 0)
-                    MediaIconButton(icon: "bookmark", title: "收藏当前区间") { panel = .interval; touch() }
-                        .disabled(!engine.seekable || engine.duration <= 0)
-                    Spacer(minLength: 0)
-                    MediaIconButton(icon: "list.bullet", title: session.queue == nil ? "精选片段" : "精选队列") { panel = session.queue == nil ? .segments : .queue; touch() }
-                    Spacer(minLength: 0)
-                    MediaIconButton(icon: landscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", title: landscape ? "切换竖屏" : "切换横屏") {
-                        session.setOrientation(landscape ? .portrait : .landscape); touch()
+            }
+        }
+        .padding(.horizontal, landscape ? 24 : 8).padding(.bottom, 6)
+        .background(alignment: .bottom) {
+            LinearGradient(colors: [.clear, .black.opacity(0.9)], startPoint: .top, endPoint: .bottom)
+                .padding(.top, -20).allowsHitTesting(false)
+        }
+    }
+
+    private func actionSheet<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        NavigationStack {
+            List { content() }
+                .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { panel = nil; touch() } } }
+        }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+    }
+    private var speedActions: some View {
+        ForEach([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3], id: \.self) { speed in
+            Button {
+                session.setSpeed(speed); panel = nil; acknowledge(rateLabel(speed), icon: "speedometer")
+            } label: {
+                if engine.speed == speed { Label(rateLabel(speed), systemImage: "checkmark") } else { Text(rateLabel(speed)) }
+            }
+        }
+    }
+    @ViewBuilder private var abActions: some View {
+        Section {
+            Button("标记 A 点", systemImage: "a.circle") {
+                panel = nil; session.markA()
+                if let a = session.abStart, session.errorMessage == nil { acknowledge("A 点 · \(timeString(a))", icon: "a.circle") }
+            }
+            Button("标记 B 点", systemImage: "b.circle") {
+                panel = nil; session.markB()
+                if let range = session.activeRange, session.errorMessage == nil { acknowledge("区间 · \(timeString(range.end - range.start))", icon: "b.circle") }
+            }
+            Button("编辑区间", systemImage: "slider.horizontal.3") { openInterval() }
+            if session.loop.range != nil {
+                Button("停止循环", systemImage: "stop.circle") { panel = nil; session.stopLoop(); acknowledge("已停止循环", icon: "stop.circle") }
+            } else {
+                Button("开始循环", systemImage: "repeat") {
+                    panel = nil
+                    do { try session.startLoop(); acknowledge("已开始循环", icon: "repeat") }
+                    catch { session.errorMessage = error.localizedDescription }
+                }
+            }
+            Button("清除区间", systemImage: "xmark.circle", role: .destructive) { panel = nil; session.clearRange(); acknowledge("已清除区间", icon: "xmark.circle") }
+        } header: { EmptyView() } footer: {
+            Text("A：\(session.abStart.map { timeString($0) } ?? "未设置")  B：\(session.abEnd.map { timeString($0) } ?? "未设置")")
+        }
+    }
+    @ViewBuilder private var moreActions: some View {
+        Section {
+            Button("将当前画面设为封面", systemImage: "photo.badge.plus") {
+                panel = nil
+                guard engine.hasFrame, !session.savingCover else { acknowledge("请等待视频画面就绪", icon: "exclamationmark.circle"); return }
+                acknowledge("正在截取封面…", icon: "photo")
+                Task {
+                    do { try await session.setCurrentCover(); acknowledge("已设为视频封面", icon: "checkmark.circle") }
+                    catch is CancellationError {} catch { session.errorMessage = error.localizedDescription }
+                }
+            }
+        }
+        Section("画面比例") {
+            ForEach(VideoAspect.allCases) { aspect in
+                Button { session.setAspect(aspect); panel = nil; acknowledge(aspect.title, icon: "rectangle") } label: {
+                    if engine.aspect == aspect { Label(aspect.title, systemImage: "checkmark") } else { Text(aspect.title) }
+                }
+            }
+        }
+        if !engine.audioTracks.isEmpty {
+            Section("音轨") {
+                ForEach(engine.audioTracks) { track in
+                    Button { session.selectAudio(track.id); panel = nil; acknowledge(track.name, icon: "speaker.wave.2") } label: {
+                        if engine.audioID == track.id { Label(track.name, systemImage: "checkmark") } else { Text(track.name) }
                     }
                 }
-                .buttonStyle(.plain)
             }
-            .padding(.horizontal, landscape ? 24 : 8)
-            .padding(.bottom, 6)
-            .background(alignment: .bottom) {
-                LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom)
-                    .padding(.top, -20).allowsHitTesting(false)
+        }
+        Section("屏幕方向") {
+            ForEach(PlayerOrientation.allCases) { direction in
+                Button { panel = nil; changeOrientation(direction) } label: {
+                    if session.orientation == direction { Label(direction.title, systemImage: "checkmark") } else { Text(direction.title) }
+                }
             }
         }
     }
 
-    private func toggleControls() {
-        withAnimation(.easeInOut(duration: 0.18)) { controlsVisible.toggle() }
-        activity = Date()
+    private func open(_ value: PlayerPanel) {
+        touch(); haptic(); panel = value
     }
-    private func touch() { activity = Date(); if !controlsVisible { withAnimation(.easeInOut(duration: 0.18)) { controlsVisible = true } } }
+    private func openInterval() {
+        guard engine.ready, engine.seekable, engine.duration > 0 else {
+            panel = nil; acknowledge("视频尚未就绪，无法设置区间", icon: "exclamationmark.circle"); return
+        }
+        open(.interval)
+    }
+    private func exitPlayer() {
+        guard !closing else { return }
+        closing = true
+        haptic()
+        close()
+    }
+    private func togglePlayback() {
+        guard engine.canToggle || session.queueFinished else { acknowledge("视频尚未就绪", icon: "exclamationmark.circle"); return }
+        session.togglePlayback()
+        acknowledge(engine.wantsPlayback ? "继续播放" : "暂停", icon: engine.wantsPlayback ? "play.fill" : "pause.fill")
+    }
+    private func jump(_ forward: Bool) {
+        guard engine.seekable, engine.duration > 0 else { acknowledge("视频尚不能定位", icon: "exclamationmark.circle"); return }
+        let interval = session.preferences.seekInterval
+        acknowledge("\(forward ? "+" : "−")\(interval) 秒", icon: forward ? "goforward" : "gobackward")
+        session.jump(Double(forward ? interval : -interval))
+    }
+    private func changeOrientation(_ direction: PlayerOrientation) {
+        acknowledge(direction.title, icon: "iphone")
+        session.setOrientation(direction)
+    }
+    private func toggleControls() { controlsVisible.toggle(); activity = Date() }
+    private func touch() { activity = Date(); controlsVisible = true }
     private func setInteracting(_ value: Bool) {
-        interacting = value
-        activity = Date()
-        if !value { feedbackUntil = Date().addingTimeInterval(0.8) }
+        interacting = value; activity = Date()
+        if !value { feedbackUntil = Date().addingTimeInterval(0.9) }
     }
-    private func showFeedback(_ value: GestureFeedback?) {
-        feedback = value
-        feedbackUntil = Date().addingTimeInterval(0.9)
-    }
-    private func applyOrientation() {
-        OrientationController.apply(session.orientation) { session.errorMessage = $0 }
-    }
+    private func showFeedback(_ value: GestureFeedback?) { feedback = value; feedbackUntil = Date().addingTimeInterval(1.1) }
+    private func haptic() { if session.preferences.hapticsEnabled { UIImpactFeedbackGenerator(style: .light).impactOccurred() } }
+    private func acknowledge(_ message: String, icon: String) { touch(); haptic(); showFeedback(GestureFeedback(icon: icon, text: message)) }
+    private func applyOrientation() { if !closing { OrientationController.apply(session.orientation) { session.errorMessage = $0 } } }
 }

@@ -27,7 +27,9 @@ enum ConfigBackup {
         for server in config.servers { _ = try server.normalized() }
         guard config.collections.allSatisfy({ !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
               (0.25...3).contains(config.settings.playbackSpeed), (12...48).contains(config.settings.subtitleSize),
-              (1...120).contains(config.settings.seekInterval) else { throw AppFailure("备份中的收藏夹或播放器设置无效。") }
+              (1...120).contains(config.settings.seekInterval),
+              config.settings.controlHideSeconds.map({ (2...15).contains($0) }) ?? true,
+              config.settings.networkCacheSeconds.map({ (1...30).contains($0) }) ?? true else { throw AppFailure("备份中的收藏夹或播放器设置无效。") }
         func validRemote(_ reference: MediaReference) -> Bool {
             guard case let .smb(id, share, path) = reference else { return !reference.path.isEmpty }
             return serverIDs.contains(id) && SMBPath.isComponent(share) && !path.isEmpty && (try? SMBPath.canonical(path)) == path

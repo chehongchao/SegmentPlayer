@@ -95,8 +95,6 @@ func testDisk() throws {
     check((try? disk.loadConfig()) == nil, "corrupt config detected")
 }
 try testDisk()
-print("All core tests passed.")
-
 // Round 2: interval scheduling, reliable subtitle identity and persistent player preferences.
 let overlapping = CueIndex([
     Cue(start: 3, end: 4, text: "short"),
@@ -375,16 +373,18 @@ let outsideID = watchConfig.rememberVideo(otherDir.reference)
 watchConfig.updateVideo(outsideID) { $0.markWatched(at: Date(timeIntervalSince1970: 2000)) }
 let directory = [folder, first, second, manual, unseen, photo]
 let watchRecords = Dictionary(uniqueKeysWithValues: watchConfig.videos.map { ($0.reference, $0) })
-let groups = WatchGroups.sections(all: directory, visible: directory, records: watchRecords, filter: .all)
-check(groups.map(\.kind) == [.folders, .lastWatched, .unwatched, .watched, .images], "directory watch sections ordered with latest video first")
-check(groups.first(where: { $0.kind == .lastWatched })?.items == [first], "latest actual video is directory scoped and excludes manual marking")
-check(groups.first(where: { $0.kind == .watched })?.items == [second, manual] && groups.flatMap(\.items).count == directory.count, "watched section excludes latest duplicate")
-let searched = WatchGroups.sections(all: directory, visible: [second], records: watchRecords, filter: .all)
-check(searched.count == 1 && searched.first?.kind == .watched, "search does not relabel another video as last watched")
-let unread = WatchGroups.sections(all: directory, visible: directory, records: watchRecords, filter: .unwatched)
-check(unread.flatMap(\.items) == [folder, unseen, photo], "unwatched filter retains nonvideo items")
-let viewed = WatchGroups.sections(all: directory, visible: directory, records: watchRecords, filter: .watched)
-check(viewed.flatMap(\.items) == [folder, first, second, manual, photo], "watched filter includes pinned and completed videos")
+let latestWatch = WatchPresentation.latest(in: directory, records: watchRecords)
+check(latestWatch == first.reference, "latest watch is scoped to directory, not manually marked or other folders")
+check(WatchPresentation.filtered(directory, records: watchRecords, filter: .all) == directory, "watch state does not change file order")
+check(WatchPresentation.filtered(Array(directory.reversed()), records: watchRecords, filter: .all) == Array(directory.reversed()), "watch appearance preserves descending sort")
+check(WatchPresentation.appearance(for: first.reference, record: watchRecords[first.reference], latest: latestWatch) == .lastWatched, "latest video has distinct appearance")
+check(WatchPresentation.appearance(for: second.reference, record: watchRecords[second.reference], latest: latestWatch) == .watched, "hidden latest does not relabel another video")
+check(WatchPresentation.appearance(for: manual.reference, record: watchRecords[manual.reference], latest: latestWatch) == .completed, "completed has distinct appearance")
+check(WatchPresentation.appearance(for: unseen.reference, record: nil, latest: latestWatch) == .unwatched, "unwatched has distinct appearance")
+let unread = WatchPresentation.filtered(directory, records: watchRecords, filter: .unwatched)
+check(unread == [folder, unseen, photo], "unwatched filter retains nonvideo items in order")
+let viewed = WatchPresentation.filtered(directory, records: watchRecords, filter: .watched)
+check(viewed == [folder, first, second, manual, photo], "watched filter retains completed and latest in original order")
 watchConfig.updateVideo(watchedID) { $0.markCompleted(at: Date(timeIntervalSince1970: 30)) }
 check(watchConfig.video(first.reference)?.progress == 1 && watchConfig.video(first.reference)?.position == 0, "natural completion retains completed status and resets resume")
 watchConfig.updateVideo(watchedID) { $0.markUnwatched() }
@@ -412,4 +412,40 @@ check(restoredWatch.video(first.reference)?.coverTime == 24 && restoredWatch.vid
 var malformedCover = watchConfig
 malformedCover.updateVideo(watchedID) { $0.coverTime = -2 }
 check((try? ConfigBackup.decode(ConfigBackup.encode(malformedCover))) == nil, "invalid custom cover time rejected by backup validation")
+// Interaction and network preferences are portable; old optional values use defaults.
+check(Preferences().hideDelay == 5 && Preferences().hapticsEnabled, "five-second auto-hide and haptics defaults")
+check(Preferences().cacheSeconds == 5 && Preferences().networkSpeedEnabled && Preferences().bufferStatusEnabled, "network defaults")
+var newPrefs = watchConfig
+newPrefs.settings.controlHideSeconds = 8
+newPrefs.settings.hapticFeedback = false
+newPrefs.settings.networkCacheSeconds = 15
+newPrefs.settings.showNetworkSpeed = false
+newPrefs.settings.showBufferStatus = false
+let prefsBack = try ConfigBackup.decode(ConfigBackup.encode(newPrefs))
+check(prefsBack == newPrefs && prefsBack.settings.hideDelay == 8 && !prefsBack.settings.hapticsEnabled && prefsBack.settings.cacheSeconds == 15 && !prefsBack.settings.networkSpeedEnabled && !prefsBack.settings.bufferStatusEnabled, "all interaction and cache settings round-trip")
+var invalidPrefs = newPrefs
+invalidPrefs.settings.networkCacheSeconds = 999
+check((try? ConfigBackup.decode(ConfigBackup.encode(invalidPrefs))) == nil, "invalid cache duration rejected")
+invalidPrefs = newPrefs; invalidPrefs.settings.controlHideSeconds = 0
+check((try? ConfigBackup.decode(ConfigBackup.encode(invalidPrefs))) == nil, "invalid auto-hide duration rejected")
+var meter = NetworkReadMeter()
+check(meter.observe(bytes: 10, at: 1) == nil, "first input count establishes baseline")
+check(meter.observe(bytes: 2_000_010, at: 2) == 2_000_000, "measured network bytes per second")
+check(meter.observe(bytes: 2_000_010, at: 3) == 0, "zero read rate is legitimate when cache is full")
+check(meter.observe(bytes: 1, at: 4) == nil, "reset or wrap never generates bogus huge transfer rate")
+check(meter.observe(bytes: 2_001, at: 6) == 1000, "network rate follows new baseline")
+// Serial writer must not let a slow older checkpoint overwrite newer data or a restore.
+let writerDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+do {
+    defer { try? FileManager.default.removeItem(at: writerDir) }
+    let disk = ConfigDisk(directory: writerDir)
+    let writer = ConfigWriter(disk: disk)
+    writer.submit(watchConfig) { _ in }
+    writer.submit(newPrefs) { _ in }
+    writer.flush()
+    check(try! disk.loadConfig() == newPrefs, "ordered background writes persist latest snapshot")
+    writer.submit(newPrefs) { _ in }
+    try writer.restore(watchConfig)
+    check(try! disk.loadConfig() == watchConfig, "restore barrier prevents stale writes replacing restored data")
+}
 print("All core tests passed.")

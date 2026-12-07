@@ -21,7 +21,6 @@ struct VolumeHost: UIViewRepresentable {
     func makeUIView(context: Context) -> MPVolumeView {
         let view = MPVolumeView(frame: .zero)
         view.showsVolumeSlider = true
-        view.showsRouteButton = false
         view.alpha = 0.01
         view.isUserInteractionEnabled = false
         return view
@@ -42,80 +41,117 @@ struct GestureFeedback: Equatable {
     var text: String
 }
 
-/// A drag locks to its first dominant axis. Horizontal gestures preview a seek;
-/// vertical gestures control brightness (left) or system volume (right).
-struct PlayerGestureLayer: View {
+/// UIKit owns only the video-plane hit area. SwiftUI chrome is a sibling above it,
+/// never a child of the tap/pan recognizers. A hidden bar or center tap has no double-tap delay.
+struct PlayerGestureLayer: UIViewRepresentable {
     let session: PlaybackSession
-    let size: CGSize
     let volume: PlayerVolume
+    let controlsVisible: Bool
     let onTap: () -> Void
     let onActivity: () -> Void
     let onDragging: (Bool) -> Void
     let onFeedback: (GestureFeedback?) -> Void
-    @State private var drag: DragMode?
-    @State private var target: Double?
 
-    private enum DragMode {
-        case seek(Double), brightness(Double), volume(Double)
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let c = context.coordinator
+        let immediate = UITapGestureRecognizer(target: c, action: #selector(Coordinator.tap(_:)))
+        let side = UITapGestureRecognizer(target: c, action: #selector(Coordinator.tap(_:)))
+        let double = UITapGestureRecognizer(target: c, action: #selector(Coordinator.doubleTap(_:)))
+        double.numberOfTapsRequired = 2
+        side.require(toFail: double)
+        let pan = UIPanGestureRecognizer(target: c, action: #selector(Coordinator.pan(_:)))
+        pan.maximumNumberOfTouches = 1
+        c.immediate = immediate
+        c.side = side
+        c.double = double
+        for gesture in [immediate, side, double, pan] as [UIGestureRecognizer] {
+            gesture.delegate = c
+            view.addGestureRecognizer(gesture)
+        }
+        view.isAccessibilityElement = true
+        view.accessibilityLabel = "视频画面"
+        view.accessibilityTraits = .button
+        return view
     }
-    private var screen: UIScreen {
-        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .first(where: { $0.activationState == .foregroundActive })?.screen ?? UIScreen.main
-    }
-    var body: some View {
-        Color.clear.contentShape(Rectangle())
-            .gesture(SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture(count: 1))
-                .onEnded { tap in
-                    switch tap {
-                    case .first(let value):
-                        let forward = value.location.x >= size.width / 2
-                        let seconds = Double(session.preferences.seekInterval)
-                        session.jump(forward ? seconds : -seconds)
-                        onActivity()
-                        onFeedback(GestureFeedback(icon: forward ? "goforward" : "gobackward", text: "\(forward ? "+" : "−")\(session.preferences.seekInterval) 秒"))
-                        onDragging(false)
-                    case .second: onTap()
+    func updateUIView(_ uiView: UIView, context: Context) { context.coordinator.parent = self }
+
+    @MainActor final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: PlayerGestureLayer
+        weak var immediate: UITapGestureRecognizer?
+        weak var side: UITapGestureRecognizer?
+        weak var double: UITapGestureRecognizer?
+        private enum DragMode { case seek(Double), brightness(Double), volume(Double) }
+        private var drag: DragMode?
+        private var target: Double?
+        init(_ parent: PlayerGestureLayer) { self.parent = parent }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let view = gestureRecognizer.view else { return false }
+            let x = touch.location(in: view).x / max(1, view.bounds.width)
+            let immediateTap = !parent.controlsVisible || (x >= 0.32 && x <= 0.68)
+            if gestureRecognizer === immediate { return immediateTap }
+            if gestureRecognizer === side || gestureRecognizer === double { return !immediateTap }
+            return true
+        }
+        @objc func tap(_ gesture: UITapGestureRecognizer) { parent.onTap() }
+        @objc func doubleTap(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            parent.onActivity()
+            guard parent.session.engine.seekable else {
+                parent.onFeedback(GestureFeedback(icon: "exclamationmark.circle", text: "视频尚不能定位")); return
+            }
+            let forward = gesture.location(in: view).x >= view.bounds.midX
+            let interval = parent.session.preferences.seekInterval
+            parent.session.jump(Double(forward ? interval : -interval))
+            parent.onFeedback(GestureFeedback(icon: forward ? "goforward" : "gobackward", text: "\(forward ? "+" : "−")\(interval) 秒"))
+            if parent.session.preferences.hapticsEnabled { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+        }
+        @objc func pan(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            let size = view.bounds.size
+            let delta = gesture.translation(in: view)
+            let screen = view.window?.windowScene?.screen ?? UIScreen.main
+            switch gesture.state {
+            case .began:
+                let velocity = gesture.velocity(in: view)
+                target = nil
+                parent.onDragging(true)
+                parent.onActivity()
+                if abs(velocity.x) >= abs(velocity.y) {
+                    guard parent.session.engine.seekable, parent.session.engine.duration > 0 else {
+                        parent.onFeedback(GestureFeedback(icon: "exclamationmark.circle", text: "视频尚不能定位")); return
                     }
-                })
-            .simultaneousGesture(DragGesture(minimumDistance: 16)
-                .onChanged { value in
-                    if drag == nil {
-                        if abs(value.translation.width) >= abs(value.translation.height) {
-                            guard session.engine.seekable, session.engine.duration > 0 else { return }
-                            drag = .seek(session.engine.position)
-                        } else if value.startLocation.x < size.width / 2 {
-                            drag = .brightness(Double(screen.brightness))
-                        } else {
-                            drag = .volume(volume.value)
-                        }
-                        onDragging(true)
-                        onActivity()
-                    }
-                    guard let drag else { return }
-                    switch drag {
-                    case .seek(let start):
-                        let span = min(180, max(20, session.engine.duration / 4))
-                        let next = min(session.engine.duration, max(0, start + Double(value.translation.width / max(1, size.width)) * span))
-                        target = next
-                        onFeedback(GestureFeedback(icon: "arrow.left.and.right", text: timeString(next, precise: false)))
-                    case .brightness(let initial):
-                        let next = min(1, max(0.03, initial - Double(value.translation.height / max(100, size.height)) * 1.6))
-                        screen.brightness = CGFloat(next)
-                        onFeedback(GestureFeedback(icon: "sun.max", text: "\(Int(next * 100))%"))
-                    case .volume(let initial):
-                        let next = min(1, max(0, initial - Double(value.translation.height / max(100, size.height)) * 1.6))
-                        volume.set(next)
-                        onFeedback(GestureFeedback(icon: "speaker.wave.2", text: "\(Int(next * 100))%"))
-                    }
+                    drag = .seek(parent.session.engine.position)
+                } else if gesture.location(in: view).x - delta.x < size.width / 2 {
+                    drag = .brightness(Double(screen.brightness))
+                } else { drag = .volume(parent.volume.value) }
+            case .changed:
+                guard let drag else { return }
+                switch drag {
+                case .seek(let start):
+                    let duration = parent.session.engine.duration
+                    let span = min(180, max(20, duration / 4))
+                    let next = min(duration, max(0, start + Double(delta.x / max(1, size.width)) * span))
+                    target = next
+                    parent.onFeedback(GestureFeedback(icon: "arrow.left.and.right", text: timeString(next, precise: false)))
+                case .brightness(let initial):
+                    let next = min(1, max(0.03, initial - Double(delta.y / max(100, size.height)) * 1.6))
+                    screen.brightness = CGFloat(next)
+                    parent.onFeedback(GestureFeedback(icon: "sun.max", text: "\(Int(next * 100))%"))
+                case .volume(let initial):
+                    let next = min(1, max(0, initial - Double(delta.y / max(100, size.height)) * 1.6))
+                    parent.volume.set(next)
+                    parent.onFeedback(GestureFeedback(icon: "speaker.wave.2", text: "\(Int(next * 100))%"))
                 }
-                .onEnded { _ in
-                    if let target { session.seek(to: target) }
-                    target = nil
-                    drag = nil
-                    onDragging(false)
-                })
-            .accessibilityLabel("视频画面")
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { onTap() }
+            case .ended, .cancelled, .failed:
+                if gesture.state == .ended, let target { parent.session.seek(to: target) }
+                drag = nil; target = nil
+                parent.onDragging(false)
+            default: break
+            }
+        }
     }
 }

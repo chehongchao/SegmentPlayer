@@ -65,3 +65,15 @@ struct PlaybackClock {
         return started ? .buffering : .opening
     }
 }
+
+/// Bytes read by VLC's input module per elapsed monotonic second; not an estimate of
+/// buffered video time. A new input or wrapped 32-bit counter resets the baseline.
+struct NetworkReadMeter {
+    private var previous: (bytes: UInt32, at: Double)?
+    mutating func observe(bytes: UInt32, at: Double) -> Double? {
+        guard at.isFinite else { return nil }
+        defer { previous = (bytes, at) }
+        guard let previous, at > previous.at, bytes >= previous.bytes else { return nil }
+        return Double(bytes - previous.bytes) / (at - previous.at)
+    }
+}

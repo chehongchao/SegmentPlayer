@@ -214,10 +214,10 @@ private struct DirectoryBrowserView: View {
     private var records: [MediaReference: VideoRecord] {
         Dictionary(app.store.config.videos.map { ($0.reference, $0) }, uniquingKeysWith: { _, last in last })
     }
-    private var sections: [BrowserSection] {
-        WatchGroups.sections(all: entries, visible: visible, records: records, filter: app.store.config.settings.videoWatchFilter)
+    private var displayed: [MediaItem] {
+        WatchPresentation.filtered(visible, records: records, filter: app.store.config.settings.videoWatchFilter)
     }
-    private var displayedCount: Int { sections.reduce(0) { $0 + $1.items.count } }
+    private var latest: MediaReference? { WatchPresentation.latest(in: entries, records: records) }
     private var title: String { location.path.isEmpty ? location.share : (location.path as NSString).lastPathComponent }
 
     var body: some View {
@@ -287,49 +287,40 @@ private struct DirectoryBrowserView: View {
     }
 
     private var listContent: some View {
-        List {
-            if loading || errorMessage != nil || sections.isEmpty { directoryStatus }
-            ForEach(sections) { section in
-                Section {
-                    ForEach(section.items) { item in
-                        Button { select(item) } label: {
-                            MediaFileRow(app: app, item: item, record: records[item.reference], isLast: section.kind == .lastWatched)
-                        }
-                        .contextMenu { actions(item) }
-                    }
-                } header: { sectionHeader(section) }
+        let items = displayed
+        let lookup = records
+        let last = latest
+        return List {
+            if loading || errorMessage != nil || items.isEmpty { directoryStatus }
+            ForEach(items) { item in
+                let isLast = item.kind == .video && WatchPresentation.appearance(for: item.reference, record: lookup[item.reference], latest: last) == .lastWatched
+                Button { select(item) } label: {
+                    MediaFileRow(app: app, item: item, record: lookup[item.reference], isLast: isLast)
+                }
+                .listRowBackground(isLast ? Color.accentColor.opacity(0.10) : Color.clear)
+                .contextMenu { actions(item) }
             }
-            if displayedCount > 0 { Text("\(displayedCount) 个项目").font(.footnote).foregroundStyle(.secondary) }
+            if !items.isEmpty { Text("\(items.count) 个项目").font(.footnote).foregroundStyle(.secondary) }
         }
     }
 
     private var gridContent: some View {
-        ScrollView {
-            if loading || errorMessage != nil || sections.isEmpty { directoryStatus.padding(.horizontal) }
-            // One lazy grid for the entire directory, including section headers. The view
-            // creates thumbnail jobs only for cells actually brought into its visible range.
+        let items = displayed
+        let lookup = records
+        let last = latest
+        return ScrollView {
+            if loading || errorMessage != nil || items.isEmpty { directoryStatus.padding(.horizontal) }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 12, alignment: .top)], alignment: .leading, spacing: 18) {
-                ForEach(sections) { section in
-                    Section {
-                        ForEach(section.items) { item in
-                            Button { select(item) } label: {
-                                MediaGridCell(app: app, item: item, record: records[item.reference], isLast: section.kind == .lastWatched)
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu { actions(item) }
-                        }
-                    } header: { sectionHeader(section).padding(.vertical, 4) }
+                ForEach(items) { item in
+                    let isLast = item.kind == .video && WatchPresentation.appearance(for: item.reference, record: lookup[item.reference], latest: last) == .lastWatched
+                    Button { select(item) } label: {
+                        MediaGridCell(app: app, item: item, record: lookup[item.reference], isLast: isLast)
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu { actions(item) }
                 }
             }.padding(.horizontal, 12).padding(.vertical, 8)
-            if displayedCount > 0 { Text("\(displayedCount) 个项目").font(.footnote).foregroundStyle(.secondary).padding(.bottom, 12) }
-        }
-    }
-    private func sectionHeader(_ section: BrowserSection) -> some View {
-        HStack {
-            Text(section.kind.title).font(.subheadline.weight(.semibold))
-                .foregroundStyle(section.kind == .lastWatched ? Color.accentColor : Color.primary)
-            Spacer()
-            Text("\(section.items.count)").font(.caption).foregroundStyle(.secondary)
+            if !items.isEmpty { Text("\(items.count) 个项目").font(.footnote).foregroundStyle(.secondary).padding(.bottom, 12) }
         }
     }
     @ViewBuilder private func actions(_ item: MediaItem) -> some View {
@@ -345,7 +336,7 @@ private struct DirectoryBrowserView: View {
                 Text(errorMessage).font(.subheadline).foregroundStyle(.secondary)
                 Button("重新加载") { Task { await load() } }
             }.padding(.vertical, 8)
-        } else if sections.isEmpty && !loading {
+        } else if displayed.isEmpty && !loading {
             ContentUnavailableView(search.isEmpty ? "没有文件" : "未找到匹配文件", systemImage: "folder", description: Text("可以调整筛选条件或下拉刷新。"))
         }
     }
@@ -404,7 +395,7 @@ private struct MediaFileRow: View {
                     .frame(width: 112, height: 64).clipShape(RoundedRectangle(cornerRadius: 7))
                     .overlay(alignment: .bottom) {
                         if let record, record.isWatched, record.progress > 0 {
-                            ProgressView(value: record.progress).tint(.accentColor).padding(4)
+                            ProgressView(value: record.progress).tint(isLast ? Color.accentColor : Color.white.opacity(0.85)).padding(4)
                         }
                     }
             } else {
@@ -412,10 +403,10 @@ private struct MediaFileRow: View {
                     .foregroundStyle(item.kind == .folder ? Color.accentColor : Color.secondary)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.name).foregroundStyle(isLast ? Color.accentColor : Color.primary).lineLimit(2)
+                Text(item.name).foregroundStyle(isLast ? Color.accentColor : record?.isWatched == true ? Color.secondary : Color.primary).lineLimit(2)
                 if item.kind == .video {
                     HStack(spacing: 5) {
-                        Text(record?.watchDescription ?? "未观看").foregroundStyle(isLast || record?.isWatched != true ? Color.accentColor : Color.secondary)
+                        Text(isLast ? "上次观看 · \(record?.watchDescription ?? "已观看")" : record?.watchDescription ?? "未观看").foregroundStyle(isLast || record?.isWatched != true ? Color.accentColor : Color.secondary)
                         if isLast, let record, record.position > 0, !record.isCompleted {
                             Text("· 继续 \(timeString(record.position, precise: false))").foregroundStyle(.secondary)
                         }
@@ -428,8 +419,9 @@ private struct MediaFileRow: View {
             }
             Spacer(minLength: 4)
             if item.kind == .folder { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
-            else if record?.isCompleted == true { Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary) }
             else if isLast { Image(systemName: "play.circle.fill").foregroundStyle(.tint) }
+            else if record?.isCompleted == true { Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary) }
+            else if item.kind == .video && record?.isWatched != true { Circle().fill(Color.accentColor).frame(width: 8, height: 8) }
         }
         .contentShape(Rectangle())
     }
@@ -448,19 +440,21 @@ private struct MediaGridCell: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(alignment: .bottom) {
                     if let record, record.isWatched, record.progress > 0 {
-                        ProgressView(value: record.progress).tint(.accentColor).padding(4)
+                        ProgressView(value: record.progress).tint(isLast ? Color.accentColor : Color.white.opacity(0.85)).padding(4)
                     }
                 }
                 .overlay(alignment: .topTrailing) {
                     if record?.isCompleted == true || isLast {
-                        Image(systemName: record?.isCompleted == true ? "checkmark.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 16)).foregroundStyle(.white).shadow(radius: 3).padding(5)
+                        Image(systemName: isLast ? "play.circle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 16)).foregroundStyle(isLast ? Color.accentColor : Color.white).shadow(radius: 3).padding(5)
+                    } else if item.kind == .video && record?.isWatched != true {
+                        Circle().fill(Color.accentColor).frame(width: 9, height: 9).padding(6)
                     }
                 }
-            Text(item.name).font(.caption.weight(.medium)).foregroundStyle(isLast ? Color.accentColor : Color.primary).lineLimit(2)
+            Text(item.name).font(.caption.weight(.medium)).foregroundStyle(isLast ? Color.accentColor : record?.isWatched == true ? Color.secondary : Color.primary).lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if item.kind == .video {
-                Text(record?.watchDescription ?? "未观看").font(.caption2)
+                Text(isLast ? "上次观看 · \(record?.watchDescription ?? "已观看")" : record?.watchDescription ?? "未观看").font(.caption2)
                     .foregroundStyle(isLast || record?.isWatched != true ? Color.accentColor : Color.secondary)
             }
             if let record, !record.segments.isEmpty {
@@ -468,6 +462,6 @@ private struct MediaGridCell: View {
             } else if item.kind != .folder, let size = item.size {
                 Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)).font(.caption2).foregroundStyle(.secondary)
             }
-        }.contentShape(Rectangle())
+        }.padding(4).background(isLast ? Color.accentColor.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
     }
 }

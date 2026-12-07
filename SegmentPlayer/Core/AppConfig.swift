@@ -38,6 +38,16 @@ struct Preferences: Codable, Equatable {
     var browserLayout: BrowserLayout = .list
     var imageOrientation: PlayerOrientation = .portrait
     var watchFilter: WatchFilter?
+    var controlHideSeconds: Int?
+    var hapticFeedback: Bool?
+    var networkCacheSeconds: Int?
+    var showNetworkSpeed: Bool?
+    var showBufferStatus: Bool?
+    var hideDelay: Int { min(15, max(2, controlHideSeconds ?? 5)) }
+    var hapticsEnabled: Bool { hapticFeedback ?? true }
+    var cacheSeconds: Int { min(30, max(1, networkCacheSeconds ?? 5)) }
+    var networkSpeedEnabled: Bool { showNetworkSpeed ?? true }
+    var bufferStatusEnabled: Bool { showBufferStatus ?? true }
     var videoWatchFilter: WatchFilter { watchFilter ?? .all }
 }
 

@@ -19,11 +19,12 @@ private struct VideoCoverThumbnail: View {
     let record: VideoRecord?
     @State private var image: UIImage?
     @State private var loadedKey: VideoCoverKey?
+    @State private var loadedRevision: UUID?
     private var key: VideoCoverKey { VideoCoverKey(item: item, record: record) }
     private struct LoadID: Hashable {
         let key: VideoCoverKey
         let revision: UUID
-        let showingMedia: Bool
+        let suspended: Bool
     }
 
     var body: some View {
@@ -39,9 +40,11 @@ private struct VideoCoverThumbnail: View {
             }
         }
         .clipped()
-        .task(id: LoadID(key: key, revision: app.coverLoader.revision, showingMedia: app.presentation != nil)) {
+        .task(id: LoadID(key: key, revision: app.coverLoader.revision, suspended: app.coverLoader.suspended)) {
             let requestedKey = key
-            if app.presentation != nil { return }
+            let revision = app.coverLoader.revision
+            if loadedKey == requestedKey, loadedRevision == revision, image != nil { return }
+            if app.coverLoader.suspended { return }
             image = nil
             do {
                 let loaded = try await app.coverLoader.load(requestedKey, duration: record?.duration ?? 0) {
@@ -49,6 +52,7 @@ private struct VideoCoverThumbnail: View {
                 }
                 try Task.checkCancellation()
                 loadedKey = requestedKey
+                loadedRevision = revision
                 image = loaded
             } catch { /* Show a film icon until a cover can be extracted; never block navigation. */ }
         }

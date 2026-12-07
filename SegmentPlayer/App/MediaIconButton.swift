@@ -1,6 +1,16 @@
 import SwiftUI
 
-/// Shared media chrome, independent of the VLC and image renderers.
+/// Instant press feedback with an accessible, full-size hit region.
+struct MediaPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.55 : 1)
+            .scaleEffect(configuration.isPressed ? 0.93 : 1)
+            .background(configuration.isPressed ? Color.white.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+    }
+}
+
 struct MediaIconButton: View {
     var icon: String
     var title: String
@@ -10,10 +20,10 @@ struct MediaIconButton: View {
         Button(action: action) {
             Image(systemName: icon).font(.system(size: 20, weight: .medium))
                 .foregroundStyle(highlighted ? Color.blue : Color.white)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MediaPressStyle())
         .accessibilityLabel(title)
     }
 }
-

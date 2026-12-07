@@ -11,6 +11,7 @@ struct PlaybackRequest {
     var resumeAt: Double = 0
     var speed: Double = 1
     var aspect: VideoAspect = .fit
+    var cacheSeconds = 5
 
     func makeMedia() -> VLCMedia {
         let media = VLCMedia(url: url)
@@ -18,7 +19,7 @@ struct PlaybackRequest {
             media.addOption(":smb-user=\(server.login)")
             media.addOption(":smb-pwd=\(password)")
             if !server.domain.isEmpty { media.addOption(":smb-domain=\(server.domain)") }
-            media.addOption(":network-caching=1000")
+            media.addOption(":network-caching=\(min(30, max(1, cacheSeconds)) * 1000)")
         }
         media.addOption(":sub-track=-1")
         return media
@@ -35,6 +36,15 @@ struct VLCTrack: Identifiable, Equatable {
 @MainActor @Observable
 final class VLCPlayerEngine {
     @ObservationIgnored private let player = VLCMediaPlayer()
+    // Only primitive native controls/queries use this queue. VLCKit's cached state/time,
+    // media object assignment, and UIKit drawable ownership remain on the main actor.
+    @ObservationIgnored private let commands = DispatchQueue(label: "SegmentPlayer.vlc.commands", qos: .userInitiated)
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var openTask: Task<Void, Never>?
+    @ObservationIgnored private var openingNative = false
+    @ObservationIgnored private var probeInFlight = false
+    @ObservationIgnored private var trackQueryInFlight = false
+    @ObservationIgnored private var activeMedia: VLCMedia?
     @ObservationIgnored private var clock = PlaybackClock()
     @ObservationIgnored private var lastPauseRequest = Date.distantPast
     @ObservationIgnored private var lastRawTime: Double?
@@ -45,6 +55,19 @@ final class VLCPlayerEngine {
     @ObservationIgnored private var openedAt: Date?
     @ObservationIgnored private var lastTrackRefresh = Date.distantPast
     @ObservationIgnored private var requestedPlayback = false
+    @ObservationIgnored private var hasOpened = false
+    @ObservationIgnored private var retiring = false
+    @ObservationIgnored private var attachedView: UIView?
+    @ObservationIgnored private var lastNativeRefresh = Date.distantPast
+    @ObservationIgnored private var lastLengthRefresh = Date.distantPast
+    @ObservationIgnored private var lastStatsRefresh = Date.distantPast
+    @ObservationIgnored private var readMeter = NetworkReadMeter()
+    @ObservationIgnored private var nativeSeekable = false
+    @ObservationIgnored private var nativePlaying = false
+    @ObservationIgnored private var nativeHasVideo = false
+    private(set) var networkReading: Double?
+    private(set) var networkCache: Int?
+    private(set) var frameAvailable = false
     @ObservationIgnored private var desiredAudio: Int32?
     @ObservationIgnored private var desiredSubtitle: Int32 = -1
     @ObservationIgnored private var desiredSubtitleDelay: Double = 0
@@ -72,17 +95,32 @@ final class VLCPlayerEngine {
     var loading: Bool { wantsPlayback && (status == .opening || status == .buffering) }
     var canToggle: Bool { requestedPlayback && status != .failed }
     var playedSeconds: Double { clock.playedSeconds }
-    var hasFrame: Bool { ready && player.hasVideoOut && !seeking && status != .ended }
+    var hasFrame: Bool { ready && frameAvailable && !seeking && status != .ended }
 
-    func attach(_ view: UIView) { player.drawable = view }
-    func detach(_ view: UIView) {
-        if (player.drawable as? UIView) === view { player.drawable = nil }
+    func attach(_ view: UIView) {
+        guard !retiring, attachedView !== view else { return }
+        attachedView = view
+        player.drawable = view
+    }
+    private func send(_ operation: @escaping (VLCMediaPlayer) -> Void) {
+        let native = player
+        commands.async { operation(native) }
+    }
+    private func drainCommands() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            commands.async { continuation.resume() }
+        }
     }
 
     func open(_ request: PlaybackRequest, audioID: Int32? = nil, subtitleID: Int32 = -1, subtitleDelay: Double = 0) {
-        stop()
+        guard !retiring else { return }
+        if requestedPlayback || openingNative { stop() }
+        generation = UUID()
+        let token = generation
+        openingNative = true
+        networkCache = request.smbServer == nil ? nil : request.cacheSeconds
         let media = request.makeMedia()
-        player.media = media
+        activeMedia = media
         desiredAudio = audioID
         desiredSubtitle = subtitleID
         desiredSubtitleDelay = subtitleDelay
@@ -94,19 +132,35 @@ final class VLCPlayerEngine {
         status = .opening
         requestedPlayback = true
         wantsPlayback = true
-        player.play()
+        openTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // A previous item's seek/pause must never execute after this media assignment.
+            await self.drainCommands()
+            guard !Task.isCancelled, self.generation == token, !self.retiring else { return }
+            self.player.media = media
+            self.hasOpened = true
+            self.openingNative = false
+            self.openedAt = Date()
+            self.openTask = nil
+            if self.wantsPlayback { self.send { $0.play() } }
+        }
     }
 
     /// One sample clock for the timeline, subtitle overlays and interval scheduler.
     func sample() {
-        guard requestedPlayback, status != .failed, status != .ended else { return }
+        guard requestedPlayback, !openingNative, status != .failed, status != .ended else { return }
         let state = player.state
         let now = Date()
-        let length = Double(player.media?.length.intValue ?? 0) / 1000
-        if length > 0 && duration != length { duration = length }
-        let canSeek = player.isSeekable
-        if seekable != canSeek { seekable = canSeek }
-        let nativePlaying = player.isPlaying
+        // Cached VLCKit clock values are cheap; native input probes can take locks.
+        if let media = activeMedia, now.timeIntervalSince(lastLengthRefresh) >= (duration > 0 ? 2 : 0.35) {
+            lastLengthRefresh = now
+            let length = Double(media.length.intValue) / 1000
+            if length > 0 && duration != length { duration = length }
+        }
+        if !probeInFlight && now.timeIntervalSince(lastNativeRefresh) >= 0.35 {
+            probeNative(readNetwork: networkCache != nil && now.timeIntervalSince(lastStatsRefresh) >= 1)
+            lastNativeRefresh = now
+        }
         let raw: PlaybackStatus
         switch state {
         case .opening: raw = .opening
@@ -135,30 +189,27 @@ final class VLCPlayerEngine {
         lastRawFraction = fraction
         let actual: Double? = duration > 0 && fraction.isFinite && (0...1).contains(fraction) &&
             (usingFraction || (rawTime <= 0 && fraction > 0)) ? duration * fraction : (rawTime >= 0 ? rawTime : nil)
-        let next = clock.observe(raw: raw, nativePlaying: nativePlaying, hasVideo: player.hasVideoOut,
+        let next = clock.observe(raw: raw, nativePlaying: nativePlaying, hasVideo: nativeHasVideo,
                                  wantsPlayback: wantsPlayback, time: actual,
                                  seeking: seeking || pendingResume != nil, rate: speed,
                                  now: ProcessInfo.processInfo.systemUptime)
         if clock.started && !didStart {
             didStart = true
-            if wantsPlayback { player.rate = Float(speed) }
+            if wantsPlayback { let rate = Float(speed); send { $0.rate = rate } }
         }
         updateStatus(next)
-        if next == .ended { wantsPlayback = false }
-        if !wantsPlayback && next == .paused && nativePlaying && now.timeIntervalSince(lastPauseRequest) >= 0.25 {
+        if next == .ended { wantsPlayback = false; networkReading = nil }
+        if !wantsPlayback && next == .paused && nativePlaying && now.timeIntervalSince(lastPauseRequest) >= 0.75 {
             // A pause requested during opening can precede creation of the native input.
-            player.pause()
+            send { $0.pause() }
             lastPauseRequest = now
         }
         if !didStart, wantsPlayback, let openedAt, now.timeIntervalSince(openedAt) > 45 {
             fail("打开视频超时，请检查电脑和 SMB 连接。")
             return
         }
-        if didStart && now.timeIntervalSince(lastTrackRefresh) > 0.6 && status != .ended {
+        if didStart && now.timeIntervalSince(lastTrackRefresh) > (appliedAspect && appliedSubtitle && (desiredAudio == nil || appliedAudio) ? 8 : 2) && status != .ended {
             refreshTracks()
-            let size = player.videoSize
-            if size.width > 0, size.height > 0, size != videoSize { videoSize = size }
-            if !appliedAspect && size.width > 0 { applyAspect() }
             lastTrackRefresh = now
         }
         if didStart, seekable, duration > 0, let resume = pendingResume {
@@ -180,10 +231,41 @@ final class VLCPlayerEngine {
         if status == .ended && duration > 0 { position = duration }
     }
 
+    private func probeNative(readNetwork: Bool) {
+        probeInFlight = true
+        let token = generation
+        let media = activeMedia
+        if readNetwork { lastStatsRefresh = Date() }
+        send { [weak self] native in
+            let seekable = native.isSeekable
+            let playing = native.isPlaying
+            let hasVideo = native.hasVideoOut
+            let size = hasVideo ? native.videoSize : .zero
+            // The statistics API may not have an input until the first native frame/play event.
+            let bytes: UInt32? = readNetwork && (playing || hasVideo) ? media.map { UInt32(truncatingIfNeeded: $0.statistics.readBytes) } : nil
+            let at = ProcessInfo.processInfo.systemUptime
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, !self.retiring else { return }
+                self.probeInFlight = false
+                self.nativeSeekable = seekable; self.nativePlaying = playing; self.nativeHasVideo = hasVideo
+                if self.seekable != seekable { self.seekable = seekable }
+                if self.frameAvailable != hasVideo { self.frameAvailable = hasVideo }
+                if size.width > 0, size.height > 0 {
+                    if size != self.videoSize { self.videoSize = size }
+                    if self.didStart && !self.appliedAspect { self.applyAspect() }
+                }
+                if readNetwork {
+                    if let bytes { self.networkReading = self.readMeter.observe(bytes: bytes, at: at) }
+                    else { self.networkReading = nil; self.readMeter = NetworkReadMeter() }
+                }
+            }
+        }
+    }
+
     private func updateStatus(_ value: PlaybackStatus) { if status != value { status = value } }
 
     func play() {
-        guard canToggle else { return }
+        guard canToggle, !wantsPlayback || status == .ended else { return }
         if status == .ended {
             pendingResume = nil
             position = 0
@@ -193,13 +275,16 @@ final class VLCPlayerEngine {
         openedAt = Date()
         updateStatus(didStart ? .buffering : .opening)
         wantsPlayback = true
-        player.play()
-        if didStart { player.rate = Float(speed) }
+        if !openingNative {
+            let rate = Float(speed)
+            let started = didStart
+            send { native in native.play(); if started { native.rate = rate } }
+        }
     }
     func pause() {
-        guard canToggle, status != .ended else { return }
+        guard canToggle, wantsPlayback, status != .ended else { return }
         wantsPlayback = false
-        player.pause()
+        if !openingNative { send { $0.pause() } }
         lastPauseRequest = Date()
         clock.commanded(at: ProcessInfo.processInfo.systemUptime)
         updateStatus(.paused)
@@ -211,7 +296,8 @@ final class VLCPlayerEngine {
         let upper = duration > 0 ? duration : Double(Int32.max) / 1000
         let target = min(upper, max(0, seconds))
         clock.commanded(at: ProcessInfo.processInfo.systemUptime)
-        player.time = VLCTime(int: Int32(clamping: Int64((target * 1000).rounded())))
+        let milliseconds = Int32(clamping: Int64((target * 1000).rounded()))
+        send { $0.time = VLCTime(int: milliseconds) }
         position = target
         seeking = true
         pendingSeek = (target, Date().addingTimeInterval(2))
@@ -219,7 +305,7 @@ final class VLCPlayerEngine {
     func setSpeed(_ speed: Double) {
         guard speed.isFinite else { return }
         self.speed = min(3, max(0.25, speed))
-        if ready { player.rate = Float(self.speed) }
+        if ready { let rate = Float(self.speed); send { $0.rate = rate } }
     }
     func setAspect(_ aspect: VideoAspect) {
         self.aspect = aspect
@@ -227,13 +313,16 @@ final class VLCPlayerEngine {
         if ready { applyAspect() }
     }
     private func applyAspect() {
-        switch aspect {
-        case .fit, .fill: player.videoAspectRatio = nil
-        case .widescreen, .standard:
-            let ratio = aspect == .widescreen ? "16:9" : "4:3"
-            ratio.withCString { player.videoAspectRatio = UnsafeMutablePointer(mutating: $0) }
+        let value = aspect
+        send { native in
+            switch value {
+            case .fit, .fill: native.videoAspectRatio = nil
+            case .widescreen, .standard:
+                let ratio = value == .widescreen ? "16:9" : "4:3"
+                ratio.withCString { native.videoAspectRatio = UnsafeMutablePointer(mutating: $0) }
+            }
+            native.scaleFactor = 0
         }
-        player.scaleFactor = 0
         appliedAspect = true
     }
 
@@ -249,32 +338,43 @@ final class VLCPlayerEngine {
     }
     func setSubtitleDelay(_ seconds: Double) {
         desiredSubtitleDelay = min(60, max(-60, seconds.isFinite ? seconds : 0))
-        if ready { player.currentVideoSubTitleDelay = Int((desiredSubtitleDelay * 1_000_000).rounded()) }
+        if ready { let delay = Int((desiredSubtitleDelay * 1_000_000).rounded()); send { $0.currentVideoSubTitleDelay = delay } }
     }
     private func refreshTracks() {
-        let audio = makeTracks(player.audioTrackIndexes as? [NSNumber] ?? [], player.audioTrackNames as? [String] ?? [])
-        let subtitles = makeTracks(player.videoSubTitlesIndexes as? [NSNumber] ?? [], player.videoSubTitlesNames as? [String] ?? [])
+        guard !trackQueryInFlight, !openingNative, !retiring else { return }
+        trackQueryInFlight = true
+        let token = generation
+        send { [weak self] native in
+            let audio = Self.makeTracks(native.audioTrackIndexes as? [NSNumber] ?? [], native.audioTrackNames as? [String] ?? [])
+            let subtitles = Self.makeTracks(native.videoSubTitlesIndexes as? [NSNumber] ?? [], native.videoSubTitlesNames as? [String] ?? [])
+            let currentAudio = native.currentAudioTrackIndex
+            let currentSubtitle = native.currentVideoSubTitleIndex
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, !self.retiring else { return }
+                self.trackQueryInFlight = false
+                self.applyTracks(audio: audio, subtitles: subtitles, currentAudio: currentAudio, currentSubtitle: currentSubtitle)
+            }
+        }
+    }
+    private func applyTracks(audio: [VLCTrack], subtitles: [VLCTrack], currentAudio: Int32, currentSubtitle: Int32) {
         if audioTracks != audio { audioTracks = audio }
         if subtitleTracks != subtitles { subtitleTracks = subtitles }
         if !appliedAudio, let desiredAudio, audio.contains(where: { $0.id == desiredAudio }) {
-            player.currentAudioTrackIndex = desiredAudio
+            send { $0.currentAudioTrackIndex = desiredAudio }
             appliedAudio = true
         }
         if !appliedSubtitle && (desiredSubtitle == -1 || subtitles.contains(where: { $0.id == desiredSubtitle })) {
-            // Some streams announce tracks after playback begins. Keep checking until present.
-            player.currentVideoSubTitleIndex = desiredSubtitle
-            player.currentVideoSubTitleDelay = Int((desiredSubtitleDelay * 1_000_000).rounded())
-            appliedSubtitle = !subtitles.isEmpty
+            let id = desiredSubtitle, delay = Int((desiredSubtitleDelay * 1_000_000).rounded())
+            send { native in native.currentVideoSubTitleIndex = id; native.currentVideoSubTitleDelay = delay }
+            appliedSubtitle = desiredSubtitle == -1 || !subtitles.isEmpty
         }
-        let currentAudio = player.currentAudioTrackIndex
         let newAudio = audio.contains(where: { $0.id == currentAudio }) ? currentAudio : nil
         if audioID != newAudio { audioID = newAudio }
-        let currentSubtitle = player.currentVideoSubTitleIndex
         let newSubtitle = subtitles.contains(where: { $0.id == currentSubtitle && $0.id >= 0 }) ? currentSubtitle : -1
         if subtitleID != newSubtitle { subtitleID = newSubtitle }
         if desiredSubtitle == -1 && newSubtitle != -1 { appliedSubtitle = false }
     }
-    private func makeTracks(_ indexes: [NSNumber], _ names: [String]) -> [VLCTrack] {
+    nonisolated private static func makeTracks(_ indexes: [NSNumber], _ names: [String]) -> [VLCTrack] {
         zip(indexes, names).compactMap { number, name in
             let id = number.int32Value
             return id < 0 ? nil : VLCTrack(id: id, name: name)
@@ -286,7 +386,10 @@ final class VLCPlayerEngine {
         defer { try? FileManager.default.removeItem(at: url) }
         let width: Int32 = videoSize.width >= videoSize.height ? 480 : 0
         let height: Int32 = width == 0 ? 480 : 0
-        guard SPCaptureVideoFrame(player, url.path, width, height) else { throw AppFailure("VLC 未能截取当前画面。") }
+        let captured = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            send { native in continuation.resume(returning: SPCaptureVideoFrame(native, url.path, width, height)) }
+        }
+        guard captured else { throw AppFailure("VLC 未能截取当前画面。") }
         for _ in 0..<30 {
             if let image = UIImage(contentsOfFile: url.path) { return image }
             try await Task.sleep(for: .milliseconds(100))
@@ -295,8 +398,10 @@ final class VLCPlayerEngine {
     }
     func stop() {
         requestedPlayback = false
-        player.stop()
-        player.media = nil
+        generation = UUID()
+        openTask?.cancel(); openTask = nil; openingNative = false
+        if hasOpened { send { $0.stop() } }
+        activeMedia = nil
         status = .idle
         position = 0
         duration = 0
@@ -322,10 +427,47 @@ final class VLCPlayerEngine {
         appliedSubtitle = false
         appliedAspect = false
         lastTrackRefresh = .distantPast
+        lastNativeRefresh = .distantPast
+        lastLengthRefresh = .distantPast
+        probeInFlight = false; trackQueryInFlight = false
+        lastStatsRefresh = .distantPast
+        nativeSeekable = false; nativePlaying = false; nativeHasVideo = false
+        frameAvailable = false
+        networkReading = nil; networkCache = nil; readMeter = NetworkReadMeter()
+    }
+    /// Stop input immediately but never release/detach an active native vout. The pinned
+    /// VLCKit uses stop_async and requires stopped state before destroying the player.
+    func beginShutdown() {
+        guard !retiring else { return }
+        retiring = true
+        generation = UUID()
+        openTask?.cancel(); openTask = nil; openingNative = false
+        requestedPlayback = false
+        wantsPlayback = false
+        if hasOpened { send { $0.stop() } }
+    }
+    func finishShutdown() async {
+        beginShutdown()
+        await drainCommands()
+        if hasOpened {
+            // Wait for the async native stop to settle without occupying the UI thread.
+            // Hold the engine (and drawable) until VLC reports stopped; no forced dealloc.
+            try? await Task.sleep(for: .milliseconds(250))
+            while player.state != .stopped {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        // The native stop is asynchronous. Keep the video canvas and input until it finishes.
+        player.drawable = nil
+        attachedView = nil
+        activeMedia = nil
+        status = .idle
     }
     private func fail(_ message: String) {
         requestedPlayback = false
-        player.stop()
+        generation = UUID()
+        openTask?.cancel(); openTask = nil; openingNative = false
+        if hasOpened { send { $0.stop() } }
         wantsPlayback = false
         seeking = false
         status = .failed
@@ -336,11 +478,6 @@ final class VLCPlayerEngine {
 struct VLCVideoSurface: UIViewRepresentable {
     let engine: VLCPlayerEngine
 
-    final class Coordinator {
-        let engine: VLCPlayerEngine
-        init(engine: VLCPlayerEngine) { self.engine = engine }
-    }
-    func makeCoordinator() -> Coordinator { Coordinator(engine: engine) }
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
         view.backgroundColor = .black
@@ -350,7 +487,4 @@ struct VLCVideoSurface: UIViewRepresentable {
         return view
     }
     func updateUIView(_ uiView: UIView, context: Context) {}
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        coordinator.engine.detach(uiView)
-    }
 }
