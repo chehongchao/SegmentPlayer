@@ -1,0 +1,70 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'SegmentPlayer/**'
+      - 'SegmentPlayer.xcodeproj/**'
+      - 'Tests/**'
+      - '.github/workflows/build-ipa.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+      - name: Run core logic tests
+        run: |
+          set -euo pipefail
+          swiftc SegmentPlayer/Models.swift SegmentPlayer/Subtitles.swift Tests/main.swift -o "$RUNNER_TEMP/segment-tests"
+          "$RUNNER_TEMP/segment-tests"
+      - name: Build for iPhone and iPad without signing
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project SegmentPlayer.xcodeproj \
+            -scheme SegmentPlayer \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/SegmentBuild" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            build | tee "$RUNNER_TEMP/xcodebuild.log"
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/SegmentBuild/Build/Products/Release-iphoneos/SegmentPlayer.app"
+          test -f "$APP/SegmentPlayer"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" dist
+          ditto "$APP" "$RUNNER_TEMP/ipa/Payload/SegmentPlayer.app"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/ipa/Payload" "$PWD/dist/SegmentPlayer-unsigned.ipa"
+          unzip -t dist/SegmentPlayer-unsigned.ipa
+          shasum -a 256 dist/SegmentPlayer-unsigned.ipa > dist/SegmentPlayer-unsigned.ipa.sha256
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SegmentPlayer-unsigned-IPA
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload compiler log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xcode-build-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7

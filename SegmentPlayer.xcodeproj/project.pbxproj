@@ -1,0 +1,37 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		000000000000000000000001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SegmentPlayerApp.swift; sourceTree = "<group>"; };
+		000000000000000000000002 = { isa = PBXBuildFile; fileRef = 000000000000000000000001; };
+		000000000000000000000003 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		000000000000000000000004 = { isa = PBXBuildFile; fileRef = 000000000000000000000003; };
+		000000000000000000000005 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Subtitles.swift; sourceTree = "<group>"; };
+		000000000000000000000006 = { isa = PBXBuildFile; fileRef = 000000000000000000000005; };
+		000000000000000000000007 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerModel.swift; sourceTree = "<group>"; };
+		000000000000000000000008 = { isa = PBXBuildFile; fileRef = 000000000000000000000007; };
+		000000000000000000000009 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		00000000000000000000000A = { isa = PBXBuildFile; fileRef = 000000000000000000000009; };
+		00000000000000000000000B = { isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		00000000000000000000000C = { isa = PBXBuildFile; fileRef = 00000000000000000000000B; };
+		00000000000000000000000D = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		00000000000000000000000E = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SegmentPlayer.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		00000000000000000000000F = { isa = PBXGroup; children = (000000000000000000000001, 000000000000000000000003, 000000000000000000000005, 000000000000000000000007, 000000000000000000000009, 00000000000000000000000B, 00000000000000000000000D); path = SegmentPlayer; sourceTree = "<group>"; };
+		000000000000000000000010 = { isa = PBXGroup; children = (00000000000000000000000E); name = Products; sourceTree = "<group>"; };
+		000000000000000000000011 = { isa = PBXGroup; children = (00000000000000000000000F, 000000000000000000000010); sourceTree = "<group>"; };
+		000000000000000000000012 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000002, 000000000000000000000004, 000000000000000000000006, 000000000000000000000008, 00000000000000000000000A); runOnlyForDeploymentPostprocessing = 0; };
+		000000000000000000000013 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (00000000000000000000000C); runOnlyForDeploymentPostprocessing = 0; };
+		000000000000000000000014 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		000000000000000000000016 = { isa = PBXNativeTarget; buildConfigurationList = 000000000000000000000015; buildPhases = (000000000000000000000012, 000000000000000000000014, 000000000000000000000013); buildRules = (); dependencies = (); name = SegmentPlayer; productName = SegmentPlayer; productReference = 00000000000000000000000E; productType = "com.apple.product-type.application"; };
+		000000000000000000000018 = { isa = PBXProject; attributes = { LastSwiftUpdateCheck = 1600; LastUpgradeCheck = 1600; TargetAttributes = { 000000000000000000000016 = { CreatedOnToolsVersion = 16.0; }; }; }; buildConfigurationList = 000000000000000000000017; compatibilityVersion = "Xcode 14.0"; developmentRegion = zh_CN; hasScannedForEncodings = 0; knownRegions = (en, zh_CN, Base); mainGroup = 000000000000000000000011; productRefGroup = 000000000000000000000010; projectDirPath = ""; projectRoot = ""; targets = (000000000000000000000016); };
+		000000000000000000000019 = { isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; DEBUG_INFORMATION_FORMAT = dwarf; ENABLE_USER_SCRIPT_SANDBOXING = YES; }; name = Debug; };
+		00000000000000000000001A = { isa = XCBuildConfiguration; buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-O"; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; ENABLE_USER_SCRIPT_SANDBOXING = YES; }; name = Release; };
+		000000000000000000000017 = { isa = XCConfigurationList; buildConfigurations = (000000000000000000000019, 00000000000000000000001A); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		00000000000000000000001B = { isa = XCBuildConfiguration; buildSettings = { ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = SegmentPlayer/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.0; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks"); MARKETING_VERSION = 1.0.0; PRODUCT_BUNDLE_IDENTIFIER = org.segmentplayer.ios; PRODUCT_NAME = "$(TARGET_NAME)"; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; ENABLE_PREVIEWS = YES; }; name = Debug; };
+		00000000000000000000001C = { isa = XCBuildConfiguration; buildSettings = { ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = SegmentPlayer/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.0; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks"); MARKETING_VERSION = 1.0.0; PRODUCT_BUNDLE_IDENTIFIER = org.segmentplayer.ios; PRODUCT_NAME = "$(TARGET_NAME)"; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; ENABLE_PREVIEWS = YES; }; name = Release; };
+		000000000000000000000015 = { isa = XCConfigurationList; buildConfigurations = (00000000000000000000001B, 00000000000000000000001C); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+	};
+	rootObject = 000000000000000000000018;
+}
