@@ -1,4 +1,4 @@
-# SegmentPlayer · v2.2.1
+# SegmentPlayer · v2.2.2
 
 面向 iPhone / iPad 的个人媒体播放器，通过 SMB 连接 Windows 电脑。最低系统 iOS 17.0，使用 SwiftUI、Observation 和 MobileVLCKit；构建使用 GitHub Actions。包含 SMB 资源浏览、视频播放、图片浏览、字幕、跨视频精选队列及完整配置备份。
 
@@ -91,17 +91,25 @@ Tests/
 
 封面缓存位于应用沙盒 `Caches/VideoCovers/`，不参与 JSON 备份。配置自动保存使用后台串行原子写入；确认恢复配置时按顺序完成已有写入再替换。封面磁盘读取、JPEG 编码和淘汰在独立 actor 上执行。退出视频先关闭页面，再等待 VLC 异步停止并释放渲染资源；播放期间的底层控制和查询按顺序执行，避免 UI 直接等待大部分原生操作。
 
-## GitHub 构建
+## GitHub 构建与自动签名
 
-解压 `SegmentPlayer-v2.2.1.zip`，将项目源码、Xcode 工程、测试及 `.github/workflows/build-ipa.yml` 提交到 GitHub 仓库的 `main` 分支。推送需要仓库写权限与修改 Actions workflow 的权限。
+将项目源码提交到 GitHub 仓库的 `main` 分支（包含 `.github/workflows/build-ipa.yml` 与 `Scripts/build_signed_ipa.py`），需要仓库及 Actions workflow 写权限。工作流 `Build signed IPA` 在相关源码推送后自动运行，也可从 Actions 手动运行。macOS 15 runner 使用 Xcode 16 或更新版本，无需本地 Mac 或登录 Apple ID。
 
-工作流使用 GitHub macOS runner，不需要本地 Mac、P12 证书或 Apple ID。
+在仓库 Settings → Secrets and variables → Actions 中配置三个 Repository Secrets：
 
-工作流 `Build unsigned IPA` 自动运行，也可从 Actions 手动运行。它执行核心测试，使用 CocoaPods 获取固定版本 MobileVLCKit 3.7.5，使用 Swift Package Manager 获取 AMSMB2 4.0.3，然后通过 `SegmentPlayer.xcworkspace` 编译 Release iOS arm64 应用（禁用签名），检查运行时框架引用，打包 IPA 和 SHA256 文件并上传 Artifacts。
+| Secret | 内容 |
+| --- | --- |
+| `BUILD_CERTIFICATE_BASE64` | 包含私钥的 P12 文件的 Base64 |
+| `P12_PASSWORD` | P12 密码 |
+| `BUILD_PROVISION_PROFILE_BASE64` | iOS `.mobileprovision` 描述文件的 Base64 |
 
-构建成功后，Artifacts 中的 `SegmentPlayer-2.2.1-unsigned-IPA` 包含 `SegmentPlayer-2.2.1-unsigned.ipa`。打包时将 SwiftPM 生成的 AMSMB2.framework 嵌入 App，与 CocoaPods 嵌入的 MobileVLCKit 一同检查 ARM64 架构及动态依赖。签名工具需要正确签名应用及其中的第三方动态框架。构建不上传任何证书或密码。
+使用个人 UDID 的 Ad Hoc 或开发描述文件。证书需有效、与描述文件匹配，描述文件须授权 `org.segmentplayer.ios`（精确 App ID 或匹配的通配 App ID）并包含目标 iPhone/iPad 的 UDID。工作流自动读取 Team ID、描述文件 UUID 和签名身份，按描述文件类型选择 Xcode 的 Release Testing 或 Debugging 导出方式。缺少或不匹配的签名材料会使任务失败，不生成未签名的替代产物。
 
-如需在 macOS 本地构建，先在项目根目录执行 `pod install`，再打开生成的 `SegmentPlayer.xcworkspace`。
+工作流执行核心测试，使用 CocoaPods 获取固定版本 MobileVLCKit 3.7.5，使用 Swift Package Manager 获取 AMSMB2 4.0.3；Xcode 在 Archive 阶段嵌入并签名动态框架及应用，再通过 `xcodebuild -exportArchive` 导出签名 IPA。导出后检查 Bundle ID、版本、描述文件、签名证书、应用权限、ARM64 架构和运行时框架依赖，上传 IPA 及 SHA256 校验文件。证书和临时钥匙串在任务结束时清理，不提交到源码、不上传为独立产物。
+
+构建成功后，Actions 的 `SegmentPlayer-2.2.2-signed-IPA` Artifact 包含 `SegmentPlayer-2.2.2-signed.ipa` 和 SHA256 文件。解压 Artifact，使用爱思助手导入 IPA 安装到描述文件授权的设备，无需再次签名。签名 IPA 内含描述文件（可能包含设备 UDID），仅向受信任的人开放构建产物的访问权限。使用相同签名团队、App ID 前缀及 Bundle ID 才可能直接覆盖现有安装；实际安装由 iOS 校验。
+
+证书或描述文件到期时更新上述 Secrets，再手动运行工作流。macOS 本地开发可执行 `pod install` 后打开 `SegmentPlayer.xcworkspace`，使用 Debug 配置。
 
 ## 测试
 

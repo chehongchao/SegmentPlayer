@@ -1,4 +1,4 @@
-name: Build unsigned IPA
+name: Build signed IPA
 
 on:
   workflow_dispatch:
@@ -7,6 +7,7 @@ on:
     paths:
       - 'SegmentPlayer/**'
       - 'SegmentPlayer.xcodeproj/**'
+      - 'Scripts/**'
       - 'Tests/**'
       - 'Podfile'
       - 'Podfile.lock'
@@ -20,18 +21,22 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      VERSION: 2.2.1
+      VERSION: '2.2.2'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Show build tools
         run: |
           xcodebuild -version
           swift --version
           pod --version
-      - name: Run core logic tests
+          python3 --version
+      - name: Run core logic and signing configuration tests
         run: |
           set -euo pipefail
           bash Tests/run.sh
+          python3 -B Tests/test_signing.py
       - name: Install pinned VLC dependency
         run: |
           set -euo pipefail
@@ -44,64 +49,16 @@ jobs:
             -scheme SegmentPlayer \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SegmentPackages" \
             | tee "$RUNNER_TEMP/packages.log"
-      - name: Build for iPhone and iPad without signing
-        run: |
-          set -euo pipefail
-          xcodebuild \
-            -workspace SegmentPlayer.xcworkspace \
-            -scheme SegmentPlayer \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SegmentPackages" \
-            -derivedDataPath "$RUNNER_TEMP/SegmentBuild" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            ENABLE_USER_SCRIPT_SANDBOXING=NO \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            ONLY_ACTIVE_ARCH=NO \
-            build | tee "$RUNNER_TEMP/xcodebuild.log"
-      - name: Package IPA
-        run: |
-          set -euo pipefail
-          PRODUCTS="$RUNNER_TEMP/SegmentBuild/Build/Products/Release-iphoneos"
-          APP="$PRODUCTS/SegmentPlayer.app"
-          test -f "$APP/SegmentPlayer"
-          /usr/libexec/PlistBuddy -c 'Print MinimumOSVersion' "$APP/Info.plist"
-
-          # SwiftPM links AMSMB2 dynamically, but this project does not embed it.
-          # Copy the complete device framework from the same Xcode build products.
-          SMB_FRAMEWORK="$PRODUCTS/PackageFrameworks/AMSMB2.framework"
-          test -f "$SMB_FRAMEWORK/AMSMB2"
-          test -f "$SMB_FRAMEWORK/Info.plist"
-          mkdir -p "$APP/Frameworks"
-          ditto "$SMB_FRAMEWORK" "$APP/Frameworks/AMSMB2.framework"
-
-          # Check the app and both embedded frameworks, including their dependencies.
-          for binary in "$APP/SegmentPlayer" \
-                        "$APP/Frameworks/MobileVLCKit.framework/MobileVLCKit" \
-                        "$APP/Frameworks/AMSMB2.framework/AMSMB2"; do
-            test -f "$binary"
-            /usr/bin/lipo "$binary" -verify_arch arm64
-            dependencies="$(/usr/bin/otool -L "$binary")"
-            printf '%s\n' "$dependencies"
-            while IFS= read -r dependency; do
-              relative="${dependency#@rpath/}"
-              if [[ "$relative" == libswift* ]]; then continue; fi
-              test -f "$APP/Frameworks/$relative" || { echo "Missing runtime dependency: $dependency (required by $binary)"; exit 1; }
-            done < <(printf '%s\n' "$dependencies" | awk '$1 ~ /^@rpath\// {print $1}')
-          done
-          mkdir -p "$RUNNER_TEMP/ipa/Payload" dist
-          ditto "$APP" "$RUNNER_TEMP/ipa/Payload/SegmentPlayer.app"
-          IPA="SegmentPlayer-${VERSION}-unsigned.ipa"
-          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/ipa/Payload" "$PWD/dist/$IPA"
-          unzip -t "dist/$IPA"
-          (cd dist && shasum -a 256 "$IPA" > "$IPA.sha256")
-      - name: Upload IPA
+      - name: Archive, sign, export and verify IPA
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.BUILD_PROVISION_PROFILE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+        run: python3 -B Scripts/build_signed_ipa.py
+      - name: Upload signed IPA
         uses: actions/upload-artifact@v4
         with:
-          name: SegmentPlayer-${{ env.VERSION }}-unsigned-IPA
+          name: SegmentPlayer-${{ env.VERSION }}-signed-IPA
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -114,5 +71,6 @@ jobs:
             ${{ runner.temp }}/pod-install.log
             ${{ runner.temp }}/packages.log
             ${{ runner.temp }}/xcodebuild.log
+            ${{ runner.temp }}/export.log
           if-no-files-found: ignore
           retention-days: 7

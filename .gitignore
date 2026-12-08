@@ -8,3 +8,9 @@ dist/
 Pods/
 SegmentPlayer.xcworkspace/
 .swiftpm/
+
+# Signing material must remain in GitHub Actions Secrets.
+*.p12
+*.mobileprovision
+*.keychain-db
+__pycache__/
