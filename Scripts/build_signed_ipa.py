@@ -252,9 +252,6 @@ def build():
             dist.mkdir(exist_ok=True)
             output = dist / f"SegmentPlayer-{version}-signed.ipa"
             shutil.copyfile(ipa, output)
-            with output.open("rb") as stream:
-                digest = sha256_stream(stream)
-            (dist / f"{output.name}.sha256").write_text(f"{digest}  {output.name}\n", encoding="ascii")
             print(f"Verified signed IPA: {output.name}", flush=True)
         finally:
             # Only touch files and keychains created by this invocation.
@@ -264,13 +261,6 @@ def build():
                 subprocess.run(["security", "list-keychains", "-d", "user", "-s", *previous_keychains], check=False)
             if keychain.exists():
                 subprocess.run(["security", "delete-keychain", str(keychain)], check=False)
-
-
-def sha256_stream(stream):
-    digest = hashlib.sha256()
-    for block in iter(lambda: stream.read(1024 * 1024), b""):
-        digest.update(block)
-    return digest.hexdigest()
 
 
 if __name__ == "__main__":

@@ -81,7 +81,7 @@ class SigningConfigurationTests(unittest.TestCase):
                 (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": actual_id,
                                                                  "CFBundleShortVersionString": "0.0.0"}))
                 with self.assertRaisesRegex(SigningError, expected_error):
-                    verify_app(app, cfg, HASH, "2.2.4", Path(temp))
+                    verify_app(app, cfg, HASH, "2.2.5", Path(temp))
 
     def test_invalid_explicit_identifier(self):
         for suffix in ("", "app..example", "app/example", "app.example ", "app.例子"):

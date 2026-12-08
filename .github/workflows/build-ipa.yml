@@ -21,7 +21,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      VERSION: '2.2.4'
+      VERSION: '2.2.5'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,17 +56,18 @@ jobs:
           P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
         run: python3 -B Scripts/build_signed_ipa.py
       - name: Upload signed IPA
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: SegmentPlayer-${{ env.VERSION }}-signed-IPA
-          path: dist/*
+          path: dist/SegmentPlayer-${{ env.VERSION }}-signed.ipa
+          archive: false
           if-no-files-found: error
           retention-days: 14
       - name: Upload build logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SegmentPlayer-build-logs
+          archive: true
           path: |
             ${{ runner.temp }}/pod-install.log
             ${{ runner.temp }}/packages.log
