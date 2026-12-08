@@ -39,20 +39,20 @@ def secret_bytes(name):
     return result
 
 
-def run(label, *args, capture=False, log=None):
+def run(label, *args, capture=False, log=None, cwd=ROOT):
     """Do not echo command arguments (security import receives the password)."""
     command = list(map(str, args))
     if log is not None:
         with Path(log).open("w", encoding="utf-8") as out:
             with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, errors="replace", cwd=ROOT) as proc:
+                                  text=True, errors="replace", cwd=cwd) as proc:
                 for line in proc.stdout:
                     out.write(line)
                     print(line, end="", flush=True)
                 status = proc.wait()
         require(status == 0, f"{label} failed (exit {status}); see {Path(log).name}.")
         return None
-    proc = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE if capture else None,
+    proc = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE if capture else None,
                           check=False)
     require(proc.returncode == 0, f"{label} failed (exit {proc.returncode}).")
     return proc.stdout
@@ -168,10 +168,17 @@ def verify_app(app, config, identity, version, work):
     require(signed.get("application-identifier") == config["app_id"], "Signed application identifier is incorrect.")
     require(signed.get("com.apple.developer.team-identifier") == config["team"], "Signed team identifier is incorrect.")
     require(signed.get("get-task-allow", False) == config["debugging"], "Signed profile type is incorrect.")
-    cert_prefix = work / "signer"
-    run("Extract public signer certificate", "codesign", "--display", "--extract-certificates", cert_prefix, app)
-    signer = Path(str(cert_prefix) + "0")
-    require(signer.is_file() and hashlib.sha1(signer.read_bytes()).hexdigest().upper() == identity,
+    verify_signer(app, identity, work)
+
+
+def verify_signer(app, identity, work):
+    # The optional prefix must not be passed as a separate positional argument.
+    # Use codesign's documented default: codesign0 (leaf certificate) in cwd.
+    run("Extract public signer certificate", "codesign", "--display", "--extract-certificates",
+        app.resolve(), cwd=work)
+    signer = work / "codesign0"
+    require(signer.is_file(), "codesign did not extract the leaf signing certificate.")
+    require(hashlib.sha1(signer.read_bytes()).hexdigest().upper() == identity,
             "Exported IPA was not signed by the selected certificate.")
 
 

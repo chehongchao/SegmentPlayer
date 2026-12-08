@@ -5,12 +5,13 @@ import hashlib
 import os
 from pathlib import Path
 import sys
+import subprocess
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Scripts"))
 from build_signed_ipa import (DEFAULT_BUNDLE_ID, SigningError, archive_signing_settings,
-                              export_options, profile_config, select_identity, secret_bytes, verify_app)
+                              export_options, profile_config, select_identity, secret_bytes, verify_app, verify_signer)
 import plistlib
 import tempfile
 
@@ -80,7 +81,7 @@ class SigningConfigurationTests(unittest.TestCase):
                 (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": actual_id,
                                                                  "CFBundleShortVersionString": "0.0.0"}))
                 with self.assertRaisesRegex(SigningError, expected_error):
-                    verify_app(app, cfg, HASH, "2.2.3", Path(temp))
+                    verify_app(app, cfg, HASH, "2.2.4", Path(temp))
 
     def test_invalid_explicit_identifier(self):
         for suffix in ("", "app..example", "app/example", "app.example ", "app.例子"):
@@ -120,6 +121,46 @@ class SigningConfigurationTests(unittest.TestCase):
             select_identity(cfg, '  0 valid identities found\n')
         with self.assertRaisesRegex(SigningError, "no valid private-key"):
             select_identity(cfg, f'  1) {"F"*40} "Apple Distribution: Other"\n')
+
+    def test_verify_signer_extracts_leaf_in_temporary_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            app = work / "verified/Payload/SegmentPlayer.app"
+            app.mkdir(parents=True)
+
+            def simulate_codesign(command, *, cwd, stdout, check):
+                self.assertEqual(command, ["codesign", "--display", "--extract-certificates", str(app.resolve())])
+                self.assertEqual(cwd, work)
+                # The default filename for the leaf is codesign0, not signer0.
+                (cwd / "codesign0").write_bytes(CERT)
+                (cwd / "codesign1").write_bytes(b"intermediate certificate")
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch("build_signed_ipa.subprocess.run", side_effect=simulate_codesign) as mock_run:
+                verify_signer(app, HASH, work)
+                mock_run.assert_called_once()
+
+    def test_verify_signer_rejects_missing_or_wrong_leaf(self):
+        for data, message in ((None, "did not extract"), (b"other certificate", "selected certificate")):
+            with self.subTest(data=data), tempfile.TemporaryDirectory() as temp:
+                work = Path(temp)
+                app = work / "SegmentPlayer.app"
+                app.mkdir()
+                if data is not None:
+                    (work / "codesign0").write_bytes(data)
+                    (work / "codesign1").write_bytes(CERT)
+                with patch("build_signed_ipa.subprocess.run", return_value=subprocess.CompletedProcess([], 0)):
+                    with self.assertRaisesRegex(SigningError, message):
+                        verify_signer(app, HASH, work)
+
+    def test_verify_signer_rejects_command_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            app = work / "SegmentPlayer.app"
+            app.mkdir()
+            with patch("build_signed_ipa.subprocess.run", return_value=subprocess.CompletedProcess([], 1)):
+                with self.assertRaisesRegex(SigningError, "Extract public signer certificate failed"):
+                    verify_signer(app, HASH, work)
 
     def test_secret_decode(self):
         with patch.dict(os.environ, {"TEST_SECRET": " YWJj\n "}):

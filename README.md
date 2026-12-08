@@ -1,4 +1,4 @@
-# SegmentPlayer · v2.2.3
+# SegmentPlayer · v2.2.4
 
 面向 iPhone / iPad 的个人媒体播放器，通过 SMB 连接 Windows 电脑。最低系统 iOS 17.0，使用 SwiftUI、Observation 和 MobileVLCKit；构建使用 GitHub Actions。包含 SMB 资源浏览、视频播放、图片浏览、字幕、跨视频精选队列及完整配置备份。
 
@@ -107,7 +107,7 @@ Tests/
 
 工作流执行核心测试，使用 CocoaPods 获取固定版本 MobileVLCKit 3.7.5，使用 Swift Package Manager 获取 AMSMB2 4.0.3；Xcode 在 Archive 阶段嵌入并签名动态框架及应用，再通过 `xcodebuild -exportArchive` 导出签名 IPA。导出后检查 Bundle ID、版本、描述文件、签名证书、应用权限、ARM64 架构和运行时框架依赖，上传 IPA 及 SHA256 校验文件。证书和临时钥匙串在任务结束时清理，不提交到源码、不上传为独立产物。
 
-构建成功后，Actions 的 `SegmentPlayer-2.2.3-signed-IPA` Artifact 包含 `SegmentPlayer-2.2.3-signed.ipa` 和 SHA256 文件。解压 Artifact，使用爱思助手导入 IPA 安装到描述文件授权的设备，无需再次签名。签名 IPA 内含描述文件（可能包含设备 UDID），仅向受信任的人开放构建产物的访问权限。
+构建成功后，Actions 的 `SegmentPlayer-2.2.4-signed-IPA` Artifact 包含 `SegmentPlayer-2.2.4-signed.ipa` 和 SHA256 文件。解压 Artifact，使用爱思助手导入 IPA 安装到描述文件授权的设备，无需再次签名。签名 IPA 内含描述文件（可能包含设备 UDID），仅向受信任的人开放构建产物的访问权限。
 
 证书或描述文件到期时更新上述 Secrets，再手动运行工作流。macOS 本地开发可执行 `pod install` 后打开 `SegmentPlayer.xcworkspace`，使用 Debug 配置。
 
