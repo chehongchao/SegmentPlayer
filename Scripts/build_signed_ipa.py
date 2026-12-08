@@ -16,7 +16,7 @@ import sys
 import tempfile
 import uuid
 
-BUNDLE_ID = "org.segmentplayer.ios"
+DEFAULT_BUNDLE_ID = "org.segmentplayer.ios"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -63,7 +63,19 @@ def profile_allows(pattern, value):
                                 and value.startswith(pattern[:-1]))
 
 
-def profile_config(profile, bundle_id=BUNDLE_ID, now=None):
+def resolve_bundle_id(pattern, default_bundle_id):
+    """An explicit profile supplies the app ID; a wildcard must authorize the app default."""
+    _, separator, authorized = pattern.partition(".")
+    require(bool(separator and authorized), "Provisioning profile has no authorized Bundle ID.")
+    bundle_id = default_bundle_id if "*" in authorized else authorized
+    require(isinstance(bundle_id, str) and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*", bundle_id),
+            "Provisioning profile has an invalid Bundle ID.")
+    require(profile_allows(authorized, bundle_id),
+            f"Provisioning profile does not authorize Bundle ID {bundle_id}.")
+    return bundle_id
+
+
+def profile_config(profile, default_bundle_id=DEFAULT_BUNDLE_ID, now=None):
     """Read only the fields needed for manual Xcode signing; do not log device IDs."""
     now = now or dt.datetime.now(dt.timezone.utc)
     expires = profile.get("ExpirationDate")
@@ -79,12 +91,12 @@ def profile_config(profile, bundle_id=BUNDLE_ID, now=None):
     require(isinstance(team, str) and re.fullmatch(r"[A-Z0-9]{10}", team) and team in teams,
             "Cannot determine the profile's signing team.")
     pattern = ent.get("application-identifier", "")
+    require(isinstance(pattern, str), "Provisioning profile has an invalid application identifier.")
     prefix = pattern.partition(".")[0]
     require(bool(prefix) and prefix in profile.get("ApplicationIdentifierPrefix", []),
             "Provisioning profile has an invalid App ID prefix.")
+    bundle_id = resolve_bundle_id(pattern, default_bundle_id)
     app_id = f"{prefix}.{bundle_id}"
-    require(profile_allows(pattern, app_id),
-            f"Provisioning profile does not authorize Bundle ID {bundle_id}.")
     debugging = ent.get("get-task-allow")
     require(isinstance(debugging, bool), "Provisioning profile has no valid get-task-allow value.")
     profile_uuid = profile.get("UUID", "")
@@ -95,7 +107,7 @@ def profile_config(profile, bundle_id=BUNDLE_ID, now=None):
     require(re.fullmatch(r"[0-9A-Fa-f-]{36}", profile_uuid), "Invalid provisioning profile UUID.")
     certs = profile.get("DeveloperCertificates", [])
     require(bool(certs), "Provisioning profile contains no signing certificates.")
-    return {"team": team, "uuid": profile_uuid, "app_id": app_id, "debugging": debugging,
+    return {"team": team, "uuid": profile_uuid, "bundle_id": bundle_id, "app_id": app_id, "debugging": debugging,
             "method": "debugging" if debugging else "release-testing",
             "certificate_hashes": {hashlib.sha1(cert).hexdigest().upper() for cert in certs}}
 
@@ -113,8 +125,15 @@ def select_identity(config, identities):
 def export_options(config, identity):
     return {"method": config["method"], "destination": "export", "signingStyle": "manual",
             "teamID": config["team"], "signingCertificate": identity,
-            "provisioningProfiles": {BUNDLE_ID: config["uuid"]},
+            "provisioningProfiles": {config["bundle_id"]: config["uuid"]},
             "manageAppVersionAndBuildNumber": False, "stripSwiftSymbols": True}
+
+
+def archive_signing_settings(config, identity_name):
+    return [f"SEGMENT_SIGNING_BUNDLE_ID={config['bundle_id']}",
+            f"SEGMENT_SIGNING_TEAM={config['team']}",
+            f"SEGMENT_SIGNING_IDENTITY={identity_name}",
+            f"SEGMENT_SIGNING_PROFILE={config['uuid']}"]
 
 
 def decode_profile(path):
@@ -124,7 +143,7 @@ def decode_profile(path):
 
 def verify_app(app, config, identity, version, work):
     info = plistlib.loads((app / "Info.plist").read_bytes())
-    require(info.get("CFBundleIdentifier") == BUNDLE_ID, "Exported IPA Bundle ID is incorrect.")
+    require(info.get("CFBundleIdentifier") == config["bundle_id"], "Exported IPA Bundle ID is incorrect.")
     require(info.get("CFBundleShortVersionString") == version, "Exported IPA version is incorrect.")
     profile = decode_profile(app / "embedded.mobileprovision")
     require(profile.get("UUID", "").lower() == config["uuid"].lower(),
@@ -178,7 +197,8 @@ def build():
             profile_path.write_bytes(profile_data)
             del cert_data, profile_data
             config = profile_config(decode_profile(profile_path))
-            print(f"Provisioning profile is compatible; Xcode export method: {config['method']}.", flush=True)
+            print(f"Provisioning profile is compatible; Bundle ID: {config['bundle_id']}; "
+                  f"Xcode export method: {config['method']}.", flush=True)
             previous_keychains = shlex.split(run("Read keychain search list", "security", "list-keychains", "-d", "user", capture=True).decode())
             run("Create temporary keychain", "security", "create-keychain", "-p", keychain_password, keychain)
             run("Set keychain lifetime", "security", "set-keychain-settings", "-lut", "21600", keychain)
@@ -208,8 +228,7 @@ def build():
                 "-configuration", "Release", "-sdk", "iphoneos", "-destination", "generic/platform=iOS",
                 "-clonedSourcePackagesDirPath", runner / "SegmentPackages", "-derivedDataPath", runner / "SegmentBuild",
                 "-archivePath", archive, "ENABLE_USER_SCRIPT_SANDBOXING=NO", "COMPILER_INDEX_STORE_ENABLE=NO",
-                "ONLY_ACTIVE_ARCH=NO", f"SEGMENT_SIGNING_TEAM={config['team']}",
-                f"SEGMENT_SIGNING_IDENTITY={identity_name}", f"SEGMENT_SIGNING_PROFILE={config['uuid']}",
+                "ONLY_ACTIVE_ARCH=NO", *archive_signing_settings(config, identity_name),
                 "archive", log=runner / "xcodebuild.log")
             require((archive / "Products/Applications/SegmentPlayer.app/Frameworks/AMSMB2.framework/AMSMB2").is_file(),
                     "AMSMB2 was not embedded by the Xcode Embed Frameworks phase.")

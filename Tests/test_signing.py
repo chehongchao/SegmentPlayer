@@ -9,7 +9,10 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Scripts"))
-from build_signed_ipa import BUNDLE_ID, SigningError, export_options, profile_config, select_identity, secret_bytes
+from build_signed_ipa import (DEFAULT_BUNDLE_ID, SigningError, archive_signing_settings,
+                              export_options, profile_config, select_identity, secret_bytes, verify_app)
+import plistlib
+import tempfile
 
 TEAM = "ABCDEF1234"
 UUID = "11111111-2222-3333-4444-555555555555"
@@ -22,7 +25,7 @@ def profile(debugging=False, pattern=None):
     return {"UUID": UUID, "ExpirationDate": dt.datetime(2030, 1, 1),
             "Platform": ["iOS"], "TeamIdentifier": [TEAM], "ApplicationIdentifierPrefix": [TEAM],
             "ProvisionedDevices": ["fixture-device"], "DeveloperCertificates": [CERT],
-            "Entitlements": {"application-identifier": pattern or f"{TEAM}.{BUNDLE_ID}",
+            "Entitlements": {"application-identifier": pattern or f"{TEAM}.{DEFAULT_BUNDLE_ID}",
                              "com.apple.developer.team-identifier": TEAM, "get-task-allow": debugging}}
 
 
@@ -30,12 +33,12 @@ class SigningConfigurationTests(unittest.TestCase):
     def test_ad_hoc(self):
         cfg = profile_config(profile(), now=NOW)
         self.assertEqual(cfg["method"], "release-testing")
-        self.assertEqual(cfg["app_id"], f"{TEAM}.{BUNDLE_ID}")
+        self.assertEqual(cfg["app_id"], f"{TEAM}.{DEFAULT_BUNDLE_ID}")
         options = export_options(cfg, HASH)
         self.assertEqual(options["signingCertificate"], HASH)
         self.assertEqual(options["signingStyle"], "manual")
         self.assertEqual(options["teamID"], TEAM)
-        self.assertEqual(options["provisioningProfiles"], {BUNDLE_ID: UUID})
+        self.assertEqual(options["provisioningProfiles"], {DEFAULT_BUNDLE_ID: UUID})
         self.assertFalse(options["manageAppVersionAndBuildNumber"])
 
     def test_development(self):
@@ -46,16 +49,55 @@ class SigningConfigurationTests(unittest.TestCase):
     def test_wildcards(self):
         for pattern in (f"{TEAM}.*", f"{TEAM}.org.segmentplayer.*"):
             with self.subTest(pattern=pattern):
-                self.assertEqual(profile_config(profile(pattern=pattern), now=NOW)["app_id"], f"{TEAM}.{BUNDLE_ID}")
-        for pattern in (f"{TEAM}.com.other.app", f"{TEAM}.org.other.*", f"{TEAM}.org.*.ios"):
+                self.assertEqual(profile_config(profile(pattern=pattern), now=NOW)["app_id"], f"{TEAM}.{DEFAULT_BUNDLE_ID}")
+        for pattern in (f"{TEAM}.org.other.*", f"{TEAM}.org.*.ios"):
             with self.subTest(pattern=pattern), self.assertRaisesRegex(SigningError, "does not authorize"):
                 profile_config(profile(pattern=pattern), now=NOW)
 
+    def test_explicit_profile_controls_all_signing_stages(self):
+        bundle_id = "app.example.registered-device"
+        p = profile(pattern=f"{TEAM}.{bundle_id}")
+        for debugging in (False, True):
+            p["Entitlements"]["get-task-allow"] = debugging
+            cfg = profile_config(p, now=NOW)
+            self.assertEqual(cfg["bundle_id"], bundle_id)
+            self.assertEqual(cfg["app_id"], f"{TEAM}.{bundle_id}")
+            self.assertEqual(export_options(cfg, HASH)["provisioningProfiles"], {bundle_id: UUID})
+            settings = archive_signing_settings(cfg, "Test Identity")
+            self.assertIn(f"SEGMENT_SIGNING_BUNDLE_ID={bundle_id}", settings)
+            self.assertIn(f"SEGMENT_SIGNING_PROFILE={UUID}", settings)
+            self.assertIn(f"SEGMENT_SIGNING_TEAM={TEAM}", settings)
+            self.assertIn("SEGMENT_SIGNING_IDENTITY=Test Identity", settings)
+
+    def test_export_verifies_resolved_bundle_id(self):
+        bundle_id = "app.example.registered-device"
+        cfg = profile_config(profile(pattern=f"{TEAM}.{bundle_id}"), now=NOW)
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp) / "SegmentPlayer.app"
+            app.mkdir()
+            for actual_id, expected_error in ((DEFAULT_BUNDLE_ID, "Bundle ID is incorrect"),
+                                               (bundle_id, "version is incorrect")):
+                (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": actual_id,
+                                                                 "CFBundleShortVersionString": "0.0.0"}))
+                with self.assertRaisesRegex(SigningError, expected_error):
+                    verify_app(app, cfg, HASH, "2.2.3", Path(temp))
+
+    def test_invalid_explicit_identifier(self):
+        for suffix in ("", "app..example", "app/example", "app.example ", "app.例子"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(SigningError, "Bundle ID"):
+                profile_config(profile(pattern=f"{TEAM}.{suffix}"), now=NOW)
+
+    def test_release_target_uses_signing_bundle_setting(self):
+        project = (Path(__file__).resolve().parents[1] / "SegmentPlayer.xcodeproj/project.pbxproj").read_text()
+        release = next(line for line in project.splitlines() if "CODE_SIGN_STYLE = Manual;" in line)
+        self.assertIn('PRODUCT_BUNDLE_IDENTIFIER = "$(SEGMENT_SIGNING_BUNDLE_ID)";', release)
+        self.assertIn(f"SEGMENT_SIGNING_BUNDLE_ID = {DEFAULT_BUNDLE_ID};", release)
+
     def test_distinct_app_prefix(self):
-        p = profile(pattern=f"ZYXWV98765.{BUNDLE_ID}")
+        p = profile(pattern=f"ZYXWV98765.{DEFAULT_BUNDLE_ID}")
         p["ApplicationIdentifierPrefix"] = ["ZYXWV98765"]
         cfg = profile_config(p, now=NOW)
-        self.assertEqual(cfg["app_id"], f"ZYXWV98765.{BUNDLE_ID}")
+        self.assertEqual(cfg["app_id"], f"ZYXWV98765.{DEFAULT_BUNDLE_ID}")
         self.assertEqual(cfg["team"], TEAM)
 
     def test_expired_and_invalid_profiles(self):
