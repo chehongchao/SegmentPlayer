@@ -43,6 +43,7 @@ struct ImageBrowserView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var index: Int
     @State private var orientation: PlayerOrientation
+    @State private var mediaScene: UIWindowScene?
     @State private var controlsVisible = true
     @State private var result: DecodedImage?
     @State private var loadedReference: MediaReference?
@@ -94,11 +95,19 @@ struct ImageBrowserView: View {
         .background(.black)
         .statusBarHidden(!controlsVisible)
         .task(id: LoadID(reference: item.reference, retry: retry)) { await load(index) }
-        .task { await Task.yield(); applyOrientation() }
+        .background {
+            MediaAppearanceObserver { scene in
+                guard mediaScene == nil else { return }
+                mediaScene = scene
+                applyOrientation()
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         .onChange(of: orientation) { _, _ in applyOrientation() }
         .onChange(of: scenePhase) { _, value in if value == .active { applyOrientation() } }
-        .sheet(isPresented: $showInfo) { information }
-        .sheet(isPresented: $showGrid) { picker }
+        .sheet(isPresented: $showInfo, onDismiss: applyOrientation) { information }
+        .sheet(isPresented: $showGrid, onDismiss: applyOrientation) { picker }
         .alert("屏幕方向", isPresented: Binding(get: { rotationError != nil }, set: { if !$0 { rotationError = nil } })) {
             Button("好", role: .cancel) { rotationError = nil }
         } message: { Text(rotationError ?? "") }
@@ -208,7 +217,13 @@ struct ImageBrowserView: View {
         index = value
     }
     private func move(_ offset: Int) { select(index + offset) }
-    private func applyOrientation() { OrientationController.apply(orientation) { rotationError = $0 } }
+    private func applyOrientation() {
+        guard app.presentation?.id == gallery.id, !showInfo, !showGrid,
+              let scene = mediaScene, scene.activationState == .foregroundActive else { return }
+        OrientationController.apply(orientation, scene: scene) { message in
+            if app.presentation?.id == gallery.id { rotationError = message }
+        }
+    }
 
     @MainActor private func load(_ target: Int) async {
         let requested = gallery.items[target]

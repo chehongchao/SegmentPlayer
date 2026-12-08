@@ -12,6 +12,9 @@ struct PlayerView: View {
     @State private var feedbackUntil = Date.distantPast
     @State private var volume = PlayerVolume()
     @State private var panel: PlayerPanel?
+    @State private var panelPresented = false
+    @State private var pendingOrientation: PlayerOrientation?
+    @State private var mediaScene: UIWindowScene?
     @State private var closing = false
     private var engine: VLCPlayerEngine { session.engine }
     private enum PlayerPanel: String, Identifiable {
@@ -80,7 +83,16 @@ struct PlayerView: View {
         .foregroundStyle(.white)
         // Keep geometry stable when the controls are toggled.
         .statusBarHidden(true)
-        .sheet(item: $panel, onDismiss: touch) { value in
+        .background {
+            MediaAppearanceObserver { scene in
+                guard mediaScene == nil, !closing else { return }
+                mediaScene = scene
+                applyOrientation()
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .sheet(item: $panel, onDismiss: panelDidDismiss) { value in
             switch value {
             case .subtitles: SubtitleSettingsView(session: session)
             case .interval: SegmentEditorView(session: session)
@@ -97,8 +109,6 @@ struct PlayerView: View {
         .task {
             session.start()
             UIApplication.shared.isIdleTimerDisabled = true
-            await Task.yield()
-            if !Task.isCancelled { applyOrientation() }
             while !Task.isCancelled && !closing {
                 session.tick()
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
@@ -121,7 +131,6 @@ struct PlayerView: View {
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { break }
             }
         }
-        .onChange(of: session.orientation) { _, _ in applyOrientation(); touch() }
         .onChange(of: engine.status) { _, status in
             if status == .ended || status == .paused || status == .failed { touch() }
         }
@@ -130,7 +139,7 @@ struct PlayerView: View {
             if !playing { touch() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { if !closing { applyOrientation() } }
+            if phase == .active { applyOrientation() }
             else { session.checkpoint() }
         }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
@@ -149,7 +158,7 @@ struct PlayerView: View {
     @ViewBuilder private var topBar: some View {
         if controlsVisible {
             HStack(spacing: 4) {
-                MediaIconButton(icon: "chevron.down", title: "关闭播放器", action: exitPlayer)
+                MediaIconButton(icon: "chevron.left", title: "返回", action: exitPlayer)
                 Text(session.record.reference.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading).allowsHitTesting(false)
                 MediaIconButton(icon: "ellipsis", title: "更多播放设置") { open(.options) }
@@ -158,10 +167,6 @@ struct PlayerView: View {
                     LinearGradient(colors: [.black.opacity(0.8), .clear], startPoint: .top, endPoint: .bottom)
                         .padding(.bottom, -16).allowsHitTesting(false)
                 }
-        } else {
-            // Always reachable, even if a video tap or state event is lost.
-            MediaIconButton(icon: "chevron.down", title: "关闭播放器", action: exitPlayer)
-                .background(.black.opacity(0.42), in: Circle()).padding(8)
         }
     }
 
@@ -286,7 +291,10 @@ struct PlayerView: View {
         }
         Section("屏幕方向") {
             ForEach(PlayerOrientation.allCases) { direction in
-                Button { panel = nil; changeOrientation(direction) } label: {
+                Button {
+                    pendingOrientation = direction
+                    panel = nil
+                } label: {
                     if session.orientation == direction { Label(direction.title, systemImage: "checkmark") } else { Text(direction.title) }
                 }
             }
@@ -294,7 +302,17 @@ struct PlayerView: View {
     }
 
     private func open(_ value: PlayerPanel) {
-        touch(); haptic(); panel = value
+        touch(); haptic()
+        panelPresented = true
+        panel = value
+    }
+    private func panelDidDismiss() {
+        panelPresented = false
+        let direction = pendingOrientation
+        pendingOrientation = nil
+        guard !closing else { return }
+        if let direction { changeOrientation(direction) }
+        else { touch(); applyOrientation() }
     }
     private func openInterval() {
         guard engine.ready, engine.seekable, engine.duration > 0 else {
@@ -322,6 +340,7 @@ struct PlayerView: View {
     private func changeOrientation(_ direction: PlayerOrientation) {
         acknowledge(direction.title, icon: "iphone")
         session.setOrientation(direction)
+        applyOrientation()
     }
     private func toggleControls() { controlsVisible.toggle(); activity = Date() }
     private func touch() { activity = Date(); controlsVisible = true }
@@ -332,5 +351,12 @@ struct PlayerView: View {
     private func showFeedback(_ value: GestureFeedback?) { feedback = value; feedbackUntil = Date().addingTimeInterval(1.1) }
     private func haptic() { if session.preferences.hapticsEnabled { UIImpactFeedbackGenerator(style: .light).impactOccurred() } }
     private func acknowledge(_ message: String, icon: String) { touch(); haptic(); showFeedback(GestureFeedback(icon: icon, text: message)) }
-    private func applyOrientation() { if !closing { OrientationController.apply(session.orientation) { session.errorMessage = $0 } } }
+    private func applyOrientation() {
+        // Initial rotation waits for UIKit appearance; sheet actions wait for dismissal.
+        guard !closing, !panelPresented, let scene = mediaScene,
+              scene.activationState == .foregroundActive else { return }
+        OrientationController.apply(session.orientation, scene: scene) { message in
+            if !closing { session.errorMessage = message }
+        }
+    }
 }

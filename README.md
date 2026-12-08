@@ -1,4 +1,4 @@
-# SegmentPlayer · v2.2.0
+# SegmentPlayer · v2.2.1
 
 面向 iPhone / iPad 的个人媒体播放器，通过 SMB 连接 Windows 电脑。最低系统 iOS 17.0，使用 SwiftUI、Observation 和 MobileVLCKit；构建使用 GitHub Actions。包含 SMB 资源浏览、视频播放、图片浏览、字幕、跨视频精选队列及完整配置备份。
 
@@ -9,7 +9,7 @@
 - VLC 直接播放 SMB 视频，也可打开系统文件选择器中的本地视频。不复制完整视频。
 - SMB 与本地图片浏览：JPG/JPEG、PNG、WebP、HEIC/HEIF、BMP、GIF、TIFF；GIF 动画、缩放、拖动、左右切换、缩略图跳转、图片信息及横竖屏设置。
 - 播放器采用黑色沉浸式界面，常用控制悬浮显示，字幕与区间编辑使用原生面板。播放控制栏可自动隐藏。依据实际媒体时钟和播放意图判断缓冲，播放/暂停按钮在打开或缓冲时仍可使用。
-- 默认竖屏，播放器支持手动横屏、竖屏、自动旋转。临时切换不改变默认方向；退出播放恢复竖屏。
+- 默认竖屏，播放器支持手动横屏、竖屏、自动旋转。视频和图片页面完成呈现后应用默认方向；播放设置面板关闭后执行其中选择的方向。临时切换不改变默认方向；退出播放恢复竖屏。
 - 双击左右区域快进/快退，横向拖动预览并定位进度，左侧纵向滑动调整亮度、右侧纵向滑动调整系统音量。支持倍速、音轨、适应/填满画面和 16:9 / 4:3 画面比例。
 - 自动查找同目录同名字幕（包括 `Movie.zh.srt`、`Movie.en.ass` 等）；可从当前 SMB 共享目录手动选择其他字幕，或从 iOS 文件应用导入。
 - 外挂 SRT、VTT、ASS/SSA 文本字幕；支持最多两条字幕（两条外挂或一条内嵌加一条外挂）。外挂字幕分别调整字号、颜色、垂直位置、背景、时间偏移，内嵌字幕使用 VLC 并支持时间偏移。
@@ -44,7 +44,7 @@
 
 ## 播放和字幕操作
 
-- 控制栏隐藏后，单击视频平面立即显示；显示时单击中间空白区域隐藏，左右区域双击快进/快退。水平拖动时预览时间，松手定位；左、右半边上下拖动分别调整屏幕亮度和音量。控制栏和手势层分离，左上角退出按钮始终可用。
+- 控制栏隐藏后，单击视频平面立即显示；显示时单击中间空白区域隐藏，左右区域双击快进/快退。水平拖动时预览时间，松手定位；左、右半边上下拖动分别调整屏幕亮度和音量。控制栏和手势层分离，左上角向左返回按钮仅在控制栏显示时出现；隐藏控制栏时完全隐藏。
 - 底部工具栏包含播放/暂停、倍速、字幕、A-B、收藏、精选列表和方向切换。中央播放/暂停也可在缓冲时使用；加载提示不遮挡按钮。更多菜单包含将当前画面设为封面、音轨、画面比例及方向选项。
 - 字幕面板显示已导入字幕、自动匹配文件、手动导入及内嵌轨道。最多启用两条；选择字幕的调整按钮进入颜色、字号、垂直位置、背景及延迟设置。延迟正数表示后移，负数表示提前。
 - A-B 菜单可在播放时标记 A 和 B。编辑面板允许取当前时间或输入秒数/`HH:MM:SS.mmm`；区间至少 0.2 秒，并需在视频长度内。可预览无限循环、仅应用区间或收藏。进度条上用蓝色标记区间；跳出区间会停止循环。
@@ -93,19 +93,13 @@ Tests/
 
 ## GitHub 构建
 
-Windows 上将本次交付的 `SegmentPlayer-v2.2.0.zip` 与独立脚本 `push_v2.2.0.py` 放在同一目录（无需解压），在该目录执行：
-
-```powershell
-python push_v2.2.0.py
-```
-
-脚本使用电脑已配置的 Git 登录凭据和提交身份，克隆 `https://github.com/chehongchao/SegmentPlayer.git` 的 `main` 分支到临时目录，完整替换项目源码、工程、测试和当前构建工作流，保留其他无关仓库文件及 Git 历史，自动提交并普通推送。没有变更时不会重复提交。成功后清理临时目录；失败时保留目录并显示错误。脚本独立于项目，不提交进仓库，也不需要证书、密码或 Token。如果 Git 尚未配置，请先完成 Git 登录及 `user.name`、`user.email` 的设置。推送需要仓库写权限与修改 Actions workflow 的权限。
+解压 `SegmentPlayer-v2.2.1.zip`，将项目源码、Xcode 工程、测试及 `.github/workflows/build-ipa.yml` 提交到 GitHub 仓库的 `main` 分支。推送需要仓库写权限与修改 Actions workflow 的权限。
 
 工作流使用 GitHub macOS runner，不需要本地 Mac、P12 证书或 Apple ID。
 
 工作流 `Build unsigned IPA` 自动运行，也可从 Actions 手动运行。它执行核心测试，使用 CocoaPods 获取固定版本 MobileVLCKit 3.7.5，使用 Swift Package Manager 获取 AMSMB2 4.0.3，然后通过 `SegmentPlayer.xcworkspace` 编译 Release iOS arm64 应用（禁用签名），检查运行时框架引用，打包 IPA 和 SHA256 文件并上传 Artifacts。
 
-构建成功后，Artifacts 中的 `SegmentPlayer-2.2.0-unsigned-IPA` 包含 `SegmentPlayer-2.2.0-unsigned.ipa`。打包时将 SwiftPM 生成的 AMSMB2.framework 嵌入 App，与 CocoaPods 嵌入的 MobileVLCKit 一同检查 ARM64 架构及动态依赖。签名工具需要正确签名应用及其中的第三方动态框架。构建不上传任何证书或密码。
+构建成功后，Artifacts 中的 `SegmentPlayer-2.2.1-unsigned-IPA` 包含 `SegmentPlayer-2.2.1-unsigned.ipa`。打包时将 SwiftPM 生成的 AMSMB2.framework 嵌入 App，与 CocoaPods 嵌入的 MobileVLCKit 一同检查 ARM64 架构及动态依赖。签名工具需要正确签名应用及其中的第三方动态框架。构建不上传任何证书或密码。
 
 如需在 macOS 本地构建，先在项目根目录执行 `pod install`，再打开生成的 `SegmentPlayer.xcworkspace`。
 

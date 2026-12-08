@@ -14,13 +14,13 @@ enum OrientationController {
         AppDelegate.orientationMask = mask
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = explicitScene ?? scenes.first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: \.isKeyWindow) })
-            ?? scenes.first(where: { $0.activationState == .foregroundActive }) else { return }
-        if let root = scene.windows.first(where: \.isKeyWindow)?.rootViewController {
-            var controller: UIViewController? = root
-            while let current = controller {
-                current.setNeedsUpdateOfSupportedInterfaceOrientations()
-                controller = current.presentedViewController
-            }
+            ?? scenes.first(where: { $0.activationState == .foregroundActive }),
+              let root = scene.windows.first(where: \.isKeyWindow)?.rootViewController else { return }
+        // Media views call this after appearance or sheet dismissal, using their own scene.
+        var controller: UIViewController? = root
+        while let current = controller {
+            current.setNeedsUpdateOfSupportedInterfaceOrientations()
+            controller = current.presentedViewController
         }
         // A broad automatic mask permits system rotation; no forced jump is needed.
         let current = scene.interfaceOrientation
