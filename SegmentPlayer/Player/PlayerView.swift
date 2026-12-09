@@ -5,6 +5,7 @@ struct PlayerView: View {
     let session: PlaybackSession
     let close: () -> Void
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var controlsVisible = true
     @State private var activity = Date()
     @State private var interacting = false
@@ -23,66 +24,34 @@ struct PlayerView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let size = geo.size
-            let landscape = size.width > size.height
-            let rect = videoRect(in: size)
-            ZStack {
-                Color.black.ignoresSafeArea()
-                VLCVideoSurface(engine: engine)
-                    .frame(width: rect.width, height: rect.height)
-                    .position(x: rect.midX, y: rect.midY)
-                    .allowsHitTesting(false)
-                SubtitleOverlay(subtitles: session.subtitles, engine: engine,
-                    videoRect: rect.intersection(CGRect(origin: .zero, size: size)))
-                    .allowsHitTesting(false)
-                PlayerGestureLayer(session: session, volume: volume, controlsVisible: controlsVisible,
-                    onTap: toggleControls, onActivity: touch, onDragging: setInteracting, onFeedback: showFeedback)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if controlsVisible && engine.errorMessage == nil {
-                    // A fixed-size sibling: no full-screen stack or transparent button overlay.
-                    TransportControls(session: session, onToggle: togglePlayback, onJump: jump)
-                        .fixedSize()
-                }
-                if engine.loading || engine.seeking {
-                    HStack(spacing: 8) {
-                        ProgressView().tint(.white)
-                        Text(engine.seeking ? "正在定位…" : engine.status == .opening ? "正在打开…" : "缓冲中…").font(.caption)
+        ZStack {
+            videoCanvas
+                .ignoresSafeArea(.container)
+            // Chrome and HUD use the safe-area proposal, while the canvas always
+            // measures the entire window. Toggling status cannot resize the video.
+            GeometryReader { geo in
+                let landscape = geo.size.width > geo.size.height
+                Color.clear.allowsHitTesting(false)
+                    .overlay(alignment: .topLeading) {
+                        if controlsVisible { topBar }
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(.black.opacity(0.75), in: Capsule())
-                    .position(x: size.width / 2, y: max(44, size.height / 2 - 70))
-                    .allowsHitTesting(false)
-                }
-                if let message = engine.errorMessage {
-                    VStack(spacing: 14) {
-                        Image(systemName: "exclamationmark.circle").font(.largeTitle)
-                        Text(message).multilineTextAlignment(.center).font(.subheadline)
-                        Button("返回", action: exitPlayer).buttonStyle(.bordered)
-                    }.padding(24).background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
-                }
-                if let feedback {
-                    Label(feedback.text, systemImage: feedback.icon)
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .padding(12).background(.black.opacity(0.85), in: Capsule())
-                        .position(x: size.width / 2, y: max(56, size.height / 2 - 116))
-                        .allowsHitTesting(false)
-                }
-                VolumeHost(controller: volume).frame(width: 44, height: 20)
-                    .allowsHitTesting(false).accessibilityHidden(true)
-            }
-            .clipped()
-            // Intrinsic-height overlays leave the middle of the screen to UIKit gestures.
-            .overlay(alignment: .topLeading) { topBar }
-            .overlay(alignment: .bottom) {
-                if controlsVisible { bottomBar(landscape: landscape) }
+                    .overlay(alignment: .bottom) {
+                        if controlsVisible { bottomBar(landscape: landscape) }
+                    }
+                    .overlay {
+                        if let feedback {
+                            PlayerGestureHUD(feedback: feedback)
+                                .position(x: feedbackX(feedback, width: geo.size.width),
+                                          y: feedback.placement == .center ? max(62, geo.size.height / 2 - 105) : geo.size.height / 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
             }
         }
         .background(.black)
         .preferredColorScheme(.dark)
         .foregroundStyle(.white)
-        // Keep geometry stable when the controls are toggled.
-        .statusBarHidden(true)
+        .statusBarHidden(!controlsVisible || usesCompactStatus)
         .background {
             MediaAppearanceObserver { scene in
                 guard mediaScene == nil, !closing else { return }
@@ -131,6 +100,12 @@ struct PlayerView: View {
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { break }
             }
         }
+        .onChange(of: engine.audioSelectionResult) { _, result in
+            guard let result, result.request.userInitiated, !closing else { return }
+            let name = engine.audioTracks.first { $0.id == result.request.id }?.name ?? "音轨"
+            showFeedback(GestureFeedback(icon: result.confirmed ? "speaker.wave.2" : "exclamationmark.circle",
+                                         text: result.confirmed ? name : "未能切换至 \(name)"))
+        }
         .onChange(of: engine.status) { _, status in
             if status == .ended || status == .paused || status == .failed { touch() }
         }
@@ -144,6 +119,63 @@ struct PlayerView: View {
         }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .accessibilityAction(named: Text("显示播放控制")) { touch() }
+    }
+
+    private var usesCompactStatus: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && verticalSizeClass == .compact
+    }
+
+    private var videoCanvas: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            let rect = videoRect(in: size)
+            ZStack {
+                Color.black.ignoresSafeArea()
+                VLCVideoSurface(engine: engine)
+                    .frame(width: rect.width, height: rect.height)
+                    .position(x: rect.midX, y: rect.midY)
+                    .allowsHitTesting(false)
+                SubtitleOverlay(subtitles: session.subtitles, engine: engine,
+                    videoRect: rect.intersection(CGRect(origin: .zero, size: size)))
+                    .allowsHitTesting(false)
+                PlayerGestureLayer(session: session, volume: volume,
+                    onTap: toggleControls, onActivity: recordActivity, onDragging: setInteracting, onFeedback: showFeedback)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if controlsVisible && engine.errorMessage == nil {
+                    // A fixed-size sibling: no full-screen stack or transparent button overlay.
+                    TransportControls(session: session, onToggle: togglePlayback, onJump: jump)
+                        .fixedSize()
+                }
+                if engine.loading || engine.seeking {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.white)
+                        Text(engine.seeking ? "正在定位…" : engine.status == .opening ? "正在打开…" : "缓冲中…").font(.caption)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(.black.opacity(0.75), in: Capsule())
+                    .position(x: size.width / 2, y: max(44, size.height / 2 - 70))
+                    .allowsHitTesting(false)
+                }
+                if let message = engine.errorMessage {
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.circle").font(.largeTitle)
+                        Text(message).multilineTextAlignment(.center).font(.subheadline)
+                        Button("返回", action: exitPlayer).buttonStyle(.bordered)
+                    }.padding(24).background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
+                }
+                VolumeHost(controller: volume).frame(width: 44, height: 20)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+            .clipped()
+        }
+    }
+
+    private func feedbackX(_ feedback: GestureFeedback, width: CGFloat) -> CGFloat {
+        switch feedback.placement {
+        case .center: return width / 2
+        case .brightness: return min(38, width / 2)
+        case .volume: return max(width - 38, width / 2)
+        }
     }
 
     private func videoRect(in size: CGSize) -> CGRect {
@@ -161,11 +193,12 @@ struct PlayerView: View {
                 MediaIconButton(icon: "chevron.left", title: "返回", action: exitPlayer)
                 Text(session.record.reference.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading).allowsHitTesting(false)
+                if usesCompactStatus { PlayerDeviceStatus() }
                 MediaIconButton(icon: "ellipsis", title: "更多播放设置") { open(.options) }
             }.padding(.horizontal, 8)
                 .background(alignment: .top) {
                     LinearGradient(colors: [.black.opacity(0.8), .clear], startPoint: .top, endPoint: .bottom)
-                        .padding(.bottom, -16).allowsHitTesting(false)
+                        .padding(.bottom, -16).ignoresSafeArea(edges: .top).allowsHitTesting(false)
                 }
         }
     }
@@ -216,7 +249,7 @@ struct PlayerView: View {
         .padding(.horizontal, landscape ? 24 : 8).padding(.bottom, 6)
         .background(alignment: .bottom) {
             LinearGradient(colors: [.clear, .black.opacity(0.9)], startPoint: .top, endPoint: .bottom)
-                .padding(.top, -20).allowsHitTesting(false)
+                .padding(.top, -20).ignoresSafeArea(edges: .bottom).allowsHitTesting(false)
         }
     }
 
@@ -283,9 +316,20 @@ struct PlayerView: View {
         if !engine.audioTracks.isEmpty {
             Section("音轨") {
                 ForEach(engine.audioTracks) { track in
-                    Button { session.selectAudio(track.id); panel = nil; acknowledge(track.name, icon: "speaker.wave.2") } label: {
-                        if engine.audioID == track.id { Label(track.name, systemImage: "checkmark") } else { Text(track.name) }
+                    Button {
+                        session.selectAudio(track.id)
+                        panel = nil
+                        recordActivity()
+                        haptic()
+                        showFeedback(GestureFeedback(icon: "speaker.wave.2", text: "正在切换音轨…"))
+                    } label: {
+                        HStack {
+                            if engine.audioID == track.id { Label(track.name, systemImage: "checkmark") }
+                            else { Text(track.name) }
+                            if engine.pendingAudioID == track.id { Spacer(); ProgressView() }
+                        }
                     }
+                    .disabled(!engine.ready || engine.status == .ended)
                 }
             }
         }
@@ -298,6 +342,15 @@ struct PlayerView: View {
                     if session.orientation == direction { Label(direction.title, systemImage: "checkmark") } else { Text(direction.title) }
                 }
             }
+        }
+        Section {
+            ShareLink(item: engine.audioDiagnosticReport(), subject: Text("SegmentPlayer 音频诊断")) {
+                Label("分享音频诊断", systemImage: "square.and.arrow.up")
+            }
+        } header: {
+            EmptyView()
+        } footer: {
+            Text("音轨选中不等于解码成功。若音轨无声，可分享本次播放的音频日志。")
         }
     }
 
@@ -342,10 +395,11 @@ struct PlayerView: View {
         session.setOrientation(direction)
         applyOrientation()
     }
-    private func toggleControls() { controlsVisible.toggle(); activity = Date() }
-    private func touch() { activity = Date(); controlsVisible = true }
+    private func toggleControls() { controlsVisible.toggle(); recordActivity() }
+    private func recordActivity() { activity = Date() }
+    private func touch() { recordActivity(); controlsVisible = true }
     private func setInteracting(_ value: Bool) {
-        interacting = value; activity = Date()
+        interacting = value; recordActivity()
         if !value { feedbackUntil = Date().addingTimeInterval(0.9) }
     }
     private func showFeedback(_ value: GestureFeedback?) { feedback = value; feedbackUntil = Date().addingTimeInterval(1.1) }

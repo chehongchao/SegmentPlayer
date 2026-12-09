@@ -79,7 +79,7 @@ struct SettingsView: View {
                     LabeledContent("精选片段", value: String(store.config.videos.reduce(0) { $0 + $1.segments.count }))
                 }
                 Section("数据") {
-                    NavigationLink { BackupView(store: store) } label: { Label("数据与备份", systemImage: "externaldrive") }
+                    NavigationLink { BackupView(store: store, cloud: app.cloud) } label: { Label("数据与备份", systemImage: "externaldrive") }
                     Button("清除图片缓存", systemImage: "photo.on.rectangle.angled") {
                         Task { await app.imageLoader.clear(); cacheMessage = "图片缓存已清除"; cacheCleared = true }
                     }
@@ -95,7 +95,7 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于") {
-                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.5")
+                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0")
                     LabeledContent("视频内核", value: "VLC")
                 }
             }

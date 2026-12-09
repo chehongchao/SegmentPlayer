@@ -39,14 +39,17 @@ struct VolumeHost: UIViewRepresentable {
 struct GestureFeedback: Equatable {
     var icon: String
     var text: String
+    var level: Double? = nil
+    var placement: Placement = .center
+    enum Placement { case center, brightness, volume }
 }
 
 /// UIKit owns only the video-plane hit area. SwiftUI chrome is a sibling above it,
-/// never a child of the tap/pan recognizers. A hidden bar or center tap has no double-tap delay.
+/// never a child of the tap/pan recognizers. Center taps are immediate; side taps
+/// allow double-tap seeking in either controls state.
 struct PlayerGestureLayer: UIViewRepresentable {
     let session: PlaybackSession
     let volume: PlayerVolume
-    let controlsVisible: Bool
     let onTap: () -> Void
     let onActivity: () -> Void
     let onDragging: (Bool) -> Void
@@ -91,7 +94,7 @@ struct PlayerGestureLayer: UIViewRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let view = gestureRecognizer.view else { return false }
             let x = touch.location(in: view).x / max(1, view.bounds.width)
-            let immediateTap = !parent.controlsVisible || (x >= 0.32 && x <= 0.68)
+            let immediateTap = x >= 0.32 && x <= 0.68
             if gestureRecognizer === immediate { return immediateTap }
             if gestureRecognizer === side || gestureRecognizer === double { return !immediateTap }
             return true
@@ -118,6 +121,7 @@ struct PlayerGestureLayer: UIViewRepresentable {
             case .began:
                 let velocity = gesture.velocity(in: view)
                 target = nil
+                drag = nil
                 parent.onDragging(true)
                 parent.onActivity()
                 if abs(velocity.x) >= abs(velocity.y) {
@@ -126,8 +130,14 @@ struct PlayerGestureLayer: UIViewRepresentable {
                     }
                     drag = .seek(parent.session.engine.position)
                 } else if gesture.location(in: view).x - delta.x < size.width / 2 {
-                    drag = .brightness(Double(screen.brightness))
-                } else { drag = .volume(parent.volume.value) }
+                    let initial = Double(screen.brightness)
+                    drag = .brightness(initial)
+                    parent.onFeedback(GestureFeedback(icon: "sun.max", text: "\(Int(initial * 100))%", level: initial, placement: .brightness))
+                } else {
+                    let initial = parent.volume.value
+                    drag = .volume(initial)
+                    parent.onFeedback(GestureFeedback(icon: "speaker.wave.2", text: "\(Int(initial * 100))%", level: initial, placement: .volume))
+                }
             case .changed:
                 guard let drag else { return }
                 switch drag {
@@ -140,11 +150,11 @@ struct PlayerGestureLayer: UIViewRepresentable {
                 case .brightness(let initial):
                     let next = min(1, max(0.03, initial - Double(delta.y / max(100, size.height)) * 1.6))
                     screen.brightness = CGFloat(next)
-                    parent.onFeedback(GestureFeedback(icon: "sun.max", text: "\(Int(next * 100))%"))
+                    parent.onFeedback(GestureFeedback(icon: "sun.max", text: "\(Int(next * 100))%", level: next, placement: .brightness))
                 case .volume(let initial):
                     let next = min(1, max(0, initial - Double(delta.y / max(100, size.height)) * 1.6))
                     parent.volume.set(next)
-                    parent.onFeedback(GestureFeedback(icon: "speaker.wave.2", text: "\(Int(next * 100))%"))
+                    parent.onFeedback(GestureFeedback(icon: next == 0 ? "speaker.slash" : "speaker.wave.2", text: "\(Int(next * 100))%", level: next, placement: .volume))
                 }
             case .ended, .cancelled, .failed:
                 if gesture.state == .ended, let target { parent.session.seek(to: target) }

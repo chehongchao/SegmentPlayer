@@ -1,19 +1,91 @@
 import Foundation
 
-/// A single, portable configuration document. It contains business data only.
-enum ConfigBackup {
-    static func encode(_ config: AppConfig) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        return try encoder.encode(config.portableCopy())
+/// One portable JSON format for manual export and iCloud. Only the chosen scope is encoded.
+struct ConfigBackup: Equatable {
+    enum Scope: String, Codable, CaseIterable, Identifiable {
+        case connections, full
+        var id: Self { self }
+        var title: String { self == .connections ? "连接数据" : "全部数据" }
+        var filename: String { self == .connections ? "connections" : "backup" }
     }
 
-    static func decode(_ data: Data) throws -> AppConfig {
-        let decoder = JSONDecoder()
-        var config = try decoder.decode(AppConfig.self, from: data).portableCopy()
-        try validate(config)
-        config.segmentOrder = config.favorites().map(\.id)
-        return config
+    let scope: Scope
+    let snapshot: ConfigSnapshot
+
+    private init(scope: Scope, snapshot: ConfigSnapshot) {
+        self.scope = scope
+        self.snapshot = snapshot
+    }
+
+    private struct Document: Codable {
+        let scope: Scope
+        let modifiedAt: Date?
+        let servers: [SMBServer]?
+        let config: AppConfig?
+        let passwords: [String: String]
+    }
+
+    static func encode(_ snapshot: ConfigSnapshot, scope: Scope) throws -> Data {
+        try snapshot.validatePasswords()
+        if scope == .full { try validate(snapshot.config) }
+        else { for server in snapshot.config.servers { _ = try server.normalized() } }
+        let document = Document(scope: scope, modifiedAt: snapshot.modifiedAt,
+            servers: scope == .connections ? snapshot.config.servers : nil,
+            config: scope == .full ? snapshot.config.portableCopy() : nil,
+            passwords: Dictionary(uniqueKeysWithValues: snapshot.passwords.map { ($0.key.uuidString, $0.value) }))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(document)
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        let document = try JSONDecoder().decode(Document.self, from: data)
+        var config: AppConfig
+        switch document.scope {
+        case .connections:
+            guard let servers = document.servers, document.config == nil else { throw AppFailure("连接备份格式无效。") }
+            config = AppConfig(servers: servers)
+        case .full:
+            guard let full = document.config, document.servers == nil else { throw AppFailure("完整备份格式无效。") }
+            config = full.portableCopy()
+        }
+        config.servers = try config.servers.map { try $0.normalized() }
+        var passwords: [UUID: String] = [:]
+        for (key, value) in document.passwords {
+            guard let id = UUID(uuidString: key), passwords.updateValue(value, forKey: id) == nil else {
+                throw AppFailure("备份中的密码标识无效。")
+            }
+        }
+        let snapshot = ConfigSnapshot(config: config, passwords: passwords, modifiedAt: document.modifiedAt)
+        try snapshot.validatePasswords()
+        if document.scope == .full {
+            try validate(config)
+            config.segmentOrder = config.favorites().map(\.id)
+        }
+        return Self(scope: document.scope, snapshot: ConfigSnapshot(config: config, passwords: passwords, modifiedAt: document.modifiedAt))
+    }
+
+    /// Connection imports upsert by UUID; unrelated servers and all library data stay intact.
+    /// Full imports replace portable data; only matching local device authorizations survive.
+    func restoring(over current: ConfigSnapshot) -> ConfigSnapshot {
+        switch scope {
+        case .connections:
+            var next = current
+            for server in snapshot.config.servers {
+                next.config.upsert(server)
+                next.passwords[server.id] = snapshot.passwords[server.id]
+            }
+            return next
+        case .full:
+            var next = snapshot
+            for i in next.config.videos.indices {
+                let reference = next.config.videos[i].reference
+                if case .local = reference {
+                    next.config.videos[i].bookmark = current.config.video(reference)?.bookmark
+                }
+            }
+            return next
+        }
     }
 
     static func validate(_ config: AppConfig) throws {

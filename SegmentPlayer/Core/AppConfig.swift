@@ -136,3 +136,24 @@ struct AppConfig: Codable, Equatable {
         return result
     }
 }
+
+/// The entire durable state, including credentials, committed in one local transaction.
+/// A nil modification date means no saved user data yet (important for cloud restoration).
+struct ConfigSnapshot: Codable, Equatable {
+    var config = AppConfig()
+    var passwords: [UUID: String] = [:]
+    var modifiedAt: Date?
+
+    mutating func alignPasswords() {
+        let ids = Set(config.servers.map(\.id))
+        passwords = passwords.filter { ids.contains($0.key) }
+        for id in ids where passwords[id] == nil { passwords[id] = "" }
+    }
+
+    func validatePasswords() throws {
+        let ids = config.servers.map(\.id)
+        guard Set(ids).count == ids.count, Set(passwords.keys) == Set(ids) else {
+            throw AppFailure("服务器标识与密码数据不匹配。")
+        }
+    }
+}

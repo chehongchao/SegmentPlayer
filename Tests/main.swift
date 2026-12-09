@@ -5,6 +5,28 @@ func check(_ condition: @autoclosure () -> Bool, _ label: String) {
     print("PASS: \(label)")
 }
 
+
+func makeSnapshot(_ config: AppConfig, passwords: [UUID: String] = [:]) -> ConfigSnapshot {
+    var snapshot = ConfigSnapshot(config: config, passwords: passwords, modifiedAt: Date(timeIntervalSince1970: 1_765_000_000))
+    snapshot.alignPasswords()
+    return snapshot
+}
+
+func fullRoundTrip(_ config: AppConfig) throws -> AppConfig {
+    try ConfigBackup.decode(ConfigBackup.encode(makeSnapshot(config), scope: .full)).snapshot.config
+}
+
+// Build a malformed external document directly, so decoding is tested independently of export validation.
+func externalFullBackup(_ config: AppConfig) throws -> Data {
+    let snapshot = makeSnapshot(config)
+    let encoded = try JSONEncoder().encode(config)
+    return try JSONSerialization.data(withJSONObject: [
+        "scope": "full",
+        "config": try JSONSerialization.jsonObject(with: encoded),
+        "passwords": Dictionary(uniqueKeysWithValues: snapshot.passwords.map { ($0.key.uuidString, $0.value) })
+    ])
+}
+
 check(parseTime("01:02:03.456") == 3723.456, "timecode parsing")
 check(parseTime("12.5") == 12.5, "seconds parsing")
 check(parseTime("01:60") == nil && parseTime("-1") == nil && parseTime("NaN") == nil, "invalid time rejected")
@@ -76,25 +98,47 @@ func testDisk() throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let disk = ConfigDisk(directory: dir)
-    check(try! disk.loadConfig() == AppConfig(), "initial empty config")
-    try disk.saveConfig(config)
-    try disk.saveCredentials([server.id: "sample-test-password"])
+    check(try! disk.load() == ConfigSnapshot(), "initial empty snapshot has no modification date")
+    let original = makeSnapshot(config, passwords: [server.id: "sample-test-password"])
+    try disk.save(original)
     let reopened = ConfigDisk(directory: dir)
-    let reloaded = try reopened.loadConfig()
-    check(reloaded == config && reloaded.video(ref)?.segments == [segment], "atomic disk config reload")
-    let credentials = try reopened.loadCredentials()
-    check(credentials[server.id] == "sample-test-password", "separate credential reload")
-    let text = try String(contentsOf: dir.appendingPathComponent("config.json"), encoding: .utf8)
-    check(!text.contains("sample-test-password"), "config excludes passwords")
+    let reloaded = try reopened.load()
+    check(reloaded == original && reloaded.config.video(ref)?.segments == [segment], "atomic disk snapshot reload includes configuration and password")
+    check(reloaded.passwords[server.id] == "sample-test-password", "credentials reload in same snapshot")
+    check(reloaded.config.video(.local(path: "/local/file.mp4"))?.bookmark == Data([1, 2, 3]), "local snapshot retains device authorization")
     var next = reloaded
-    next.updateVideo(id) { $0.position = 11 }
-    try disk.saveConfig(next)
-    let updated = try disk.loadConfig()
-    check(updated.video(ref)?.position == 11, "atomic checkpoint replacement")
-    try Data("broken".utf8).write(to: dir.appendingPathComponent("config.json"))
-    check((try? disk.loadConfig()) == nil, "corrupt config detected")
+    next.config.updateVideo(id) { $0.position = 11 }
+    next.passwords[server.id] = "changed"
+    try disk.save(next)
+    let updated = try disk.load()
+    check(updated.config.video(ref)?.position == 11 && updated.passwords[server.id] == "changed", "atomic checkpoint replaces configuration and passwords together")
+    try Data("broken".utf8).write(to: dir.appendingPathComponent("state.json"))
+    check((try? disk.load()) == nil, "corrupt snapshot detected")
 }
 try testDisk()
+
+func testExistingLocalData() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let oldConfig = dir.appendingPathComponent("config.json")
+    let oldPasswords = dir.appendingPathComponent("credentials.json")
+    try JSONEncoder().encode(config).write(to: oldConfig)
+    try JSONEncoder().encode([server.id: "old-password", UUID(): "orphan"]).write(to: oldPasswords)
+    let disk = ConfigDisk(directory: dir)
+    let loaded = try disk.load()
+    check(loaded.config == config && loaded.passwords == [server.id: "old-password"], "existing installed data and matching passwords preserved")
+    check(loaded.modifiedAt != nil && FileManager.default.fileExists(atPath: dir.appendingPathComponent("state.json").path), "existing data committed to one snapshot")
+    check(!FileManager.default.fileExists(atPath: oldConfig.path) && !FileManager.default.fileExists(atPath: oldPasswords.path), "old storage removed after successful commit")
+    check(try! disk.load() == loaded, "reopening uses committed snapshot")
+    try JSONEncoder().encode(config).write(to: oldConfig)
+    try Data("broken".utf8).write(to: dir.appendingPathComponent("state.json"))
+    check((try? disk.load()) == nil, "corrupt current snapshot never falls back to old data")
+    try FileManager.default.removeItem(at: dir.appendingPathComponent("state.json"))
+    try Data("broken password file".utf8).write(to: oldPasswords)
+    check((try? disk.load()) == nil && FileManager.default.fileExists(atPath: oldConfig.path), "unreadable existing credentials are not overwritten")
+}
+try testExistingLocalData()
 // Round 2: interval scheduling, reliable subtitle identity and persistent player preferences.
 let overlapping = CueIndex([
     Cue(start: 3, end: 4, text: "short"),
@@ -250,12 +294,17 @@ library.settings.favoriteSort = .video
 library.settings.orientation = .landscape
 library.settings.subtitleSize = 27
 library.settings.seekInterval = 15
-let backupData = try ConfigBackup.encode(library)
+library.updateVideo(videoA) { $0.audioTrackID = 5 }
+let librarySnapshot = makeSnapshot(library, passwords: [edited.id: #"test-secret-密码!\""#])
+let backupData = try ConfigBackup.encode(librarySnapshot, scope: .full)
 let backupText = String(decoding: backupData, as: UTF8.self)
-let recovered = try ConfigBackup.decode(backupData)
+let fullBackup = try ConfigBackup.decode(backupData)
+let recovered = fullBackup.snapshot.config
 check(recovered == library.portableCopy(), "full backup roundtrip includes all preferences and order")
-check(!backupText.contains("\"bookmark\"") && !backupText.contains("\"password\""), "backup excludes device authorization and passwords")
-check(recovered.video(movieA)?.subtitles == [styled] && recovered.video(movieA)?.embeddedSubtitleID == 4, "backup includes subtitle cues and selected track")
+check(!backupText.contains("\"bookmark\"") && fullBackup.snapshot.passwords == librarySnapshot.passwords, "full backup excludes device authorization and includes exact passwords")
+check(fullBackup.scope == .full && fullBackup.snapshot.modifiedAt == librarySnapshot.modifiedAt, "full backup carries scope and snapshot modification time")
+check(recovered.video(movieA)?.subtitles == [styled] && recovered.video(movieA)?.embeddedSubtitleID == 4 && recovered.video(movieA)?.audioTrackID == 5, "backup includes subtitle cues and selected subtitle/audio tracks")
+check(fullBackup.restoring(over: ConfigSnapshot()).config.video(.local(path: "/old/device/Local.mp4"))?.bookmark == nil, "restoring on a new device never copies local file access authorization")
 check(recovered.favorites().map(\.id) == library.favorites().map(\.id) && recovered.lastDirectory == library.lastDirectory, "backup retains cross-video associations and navigation")
 var relinked = recovered
 try relinked.relinkLocal(videoID: restoredLocalID, reference: .local(path: "/new/device/Local.mp4"), bookmark: Data([7]))
@@ -264,30 +313,186 @@ check((try? relinked.relinkLocal(videoID: videoA, reference: .local(path: "/a.mp
 check((try? ConfigBackup.decode(Data("not json".utf8))) == nil, "malformed backup rejected")
 var invalidBackup = recovered
 invalidBackup.videos.append(invalidBackup.videos[0])
-check((try? ConfigBackup.decode(ConfigBackup.encode(invalidBackup))) == nil, "duplicate video identity rejected on restore")
+check((try? ConfigBackup.decode(externalFullBackup(invalidBackup))) == nil, "duplicate video identity rejected on restore")
 invalidBackup = recovered; invalidBackup.segmentOrder.append(UUID())
-check((try? ConfigBackup.decode(ConfigBackup.encode(invalidBackup))) == nil, "dangling order ID rejected on restore")
+check((try? ConfigBackup.decode(externalFullBackup(invalidBackup))) == nil, "dangling order ID rejected on restore")
 invalidBackup = recovered; invalidBackup.collections = []
-check((try? ConfigBackup.decode(ConfigBackup.encode(invalidBackup))) == nil, "dangling collection rejected on restore")
+check((try? ConfigBackup.decode(externalFullBackup(invalidBackup))) == nil, "dangling collection rejected on restore")
 invalidBackup = recovered; invalidBackup.servers = []
-check((try? ConfigBackup.decode(ConfigBackup.encode(invalidBackup))) == nil, "missing server rejected on restore")
+check((try? ConfigBackup.decode(externalFullBackup(invalidBackup))) == nil, "missing server rejected on restore")
 invalidBackup = recovered; invalidBackup.settings.playbackSpeed = 9
-check((try? ConfigBackup.decode(ConfigBackup.encode(invalidBackup))) == nil, "invalid playback preference rejected on restore")
+check((try? ConfigBackup.decode(externalFullBackup(invalidBackup))) == nil, "invalid playback preference rejected on restore")
 func testBackupDisk() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
     let disk = ConfigDisk(directory: directory)
-    try disk.saveConfig(AppConfig())
-    try disk.saveCredentials([edited.id: "test-secret"])
-    let decoded = try ConfigBackup.decode(backupData)
-    try disk.saveConfig(decoded)
-    check(try! disk.loadConfig() == recovered, "full restore persists as one config replacement")
-    check(try! disk.loadCredentials()[edited.id] == "test-secret", "restoring business config leaves device credentials unchanged")
-    let original = try disk.loadConfig()
-    do { try disk.saveConfig(ConfigBackup.decode(Data("bad".utf8))) } catch { }
-    check(try! disk.loadConfig() == original, "invalid backup cannot overwrite existing config")
+    var current = makeSnapshot(library, passwords: [edited.id: "old-secret"])
+    let unrelated = SMBServer(name: "Unrelated", host: "other.local")
+    current.config.upsert(unrelated)
+    current.passwords[unrelated.id] = "obsolete"
+    try disk.save(current)
+    let restored = fullBackup.restoring(over: current)
+    try disk.save(restored)
+    check(try! disk.load() == restored && restored.config == library, "full restore persists one snapshot and retains matching local bookmark")
+    check(restored.passwords == librarySnapshot.passwords && restored.passwords[unrelated.id] == nil, "full restore replaces credentials including removing orphan passwords")
+    let original = try disk.load()
+    do { try disk.save(ConfigBackup.decode(Data("bad".utf8)).snapshot) } catch { }
+    check(try! disk.load() == original, "invalid backup cannot overwrite existing data")
 }
 try testBackupDisk()
+
+let connectionsData = try ConfigBackup.encode(librarySnapshot, scope: .connections)
+let connectionsBackup = try ConfigBackup.decode(connectionsData)
+let connectionsJSON = try JSONSerialization.jsonObject(with: connectionsData) as! [String: Any]
+check(connectionsBackup.scope == .connections && connectionsBackup.snapshot.config.servers == library.servers, "connection backup retains all server UUIDs and fields")
+check(connectionsJSON["config"] == nil && connectionsBackup.snapshot.config.videos.isEmpty && connectionsBackup.snapshot.config.collections.isEmpty, "connection backup excludes the library entirely")
+check(connectionsBackup.snapshot.passwords == librarySnapshot.passwords && connectionsBackup.snapshot.modifiedAt == librarySnapshot.modifiedAt, "connection backup contains exact passwords and modification time")
+
+// Cloud policy is intentionally separate from the iOS-only transport and UI.
+func testCloudBackupPolicy() throws {
+    let empty = ConfigSnapshot()
+    let original = librarySnapshot
+    func decide(_ local: ConfigSnapshot, readable: Bool = true, full: ConfigBackup? = nil,
+                connections: ConfigBackup? = nil, protect: Bool = false) -> CloudBackupPolicy.Decision {
+        CloudBackupPolicy.decide(local: local, readable: readable, full: full, connections: connections, protectNewInstall: protect)
+    }
+    func backup(_ snapshot: ConfigSnapshot, _ scope: ConfigBackup.Scope) throws -> ConfigBackup {
+        try ConfigBackup.decode(ConfigBackup.encode(snapshot, scope: scope))
+    }
+    check(CloudBackupPolicy.isPristine(empty), "untouched installation is pristine")
+    check(!CloudBackupPolicy.isPristine(original), "saved configuration is not pristine")
+    check(decide(empty) == .idle, "never upload initial empty configuration")
+    check(decide(original) == .upload, "existing local data creates first cloud backup")
+    check(decide(empty, full: fullBackup, connections: connectionsBackup, protect: true) == .restore, "fresh installation restores full cloud backup")
+    check(decide(empty, connections: connectionsBackup, protect: true) == .restore, "fresh installation restores independent connection backup")
+    check(decide(empty, readable: false, full: fullBackup) == .review, "unreadable local data is never silently overwritten")
+    check(decide(original, full: fullBackup, connections: connectionsBackup) == .idle, "identical cloud payload ignores local-only bookmarks and timestamps")
+    check(decide(original, full: fullBackup) == .upload, "missing connection backup is repaired")
+    check(decide(original, connections: connectionsBackup) == .upload, "missing full backup is created")
+    var newer = original
+    newer.config.settings.seekInterval = 42
+    newer.modifiedAt = original.modifiedAt!.addingTimeInterval(30)
+    let newerBackup = try backup(newer, .full)
+    check(decide(newer, full: fullBackup, connections: connectionsBackup) == .upload, "newer established local data is backed up automatically")
+    check(decide(newer, full: fullBackup, connections: connectionsBackup, protect: true) == .review, "edits made before first discovery cannot overwrite older cloud data automatically")
+    check(decide(original, full: newerBackup, connections: connectionsBackup) == .review, "older local data cannot overwrite newer cloud data")
+    var sameDate = newer
+    sameDate.modifiedAt = original.modifiedAt
+    check(decide(sameDate, full: fullBackup, connections: connectionsBackup) == .review, "equal timestamp and different payload require review")
+    var changedConnection = original
+    changedConnection.passwords[edited.id] = "new-connection-password"
+    changedConnection.modifiedAt = newer.modifiedAt
+    let newerConnection = try backup(changedConnection, .connections)
+    check(decide(empty, full: fullBackup, connections: newerConnection) == .review, "conflicting newer connection file blocks automatic full restore")
+    check(decide(changedConnection, full: fullBackup, connections: newerConnection) == .review, "inconsistent remote pair requires confirmation before writing")
+    let updatedFull = try backup(changedConnection, .full)
+    check(decide(changedConnection, full: updatedFull, connections: connectionsBackup) == .upload, "interrupted two-file upload repairs older connection backup")
+    var deleted = empty
+    deleted.modifiedAt = newer.modifiedAt
+    check(decide(deleted, full: fullBackup, connections: connectionsBackup) == .upload, "intentional deletion is distinct from uninitialized configuration")
+    check(decide(deleted, full: fullBackup, connections: connectionsBackup, protect: true) == .review, "uninitialized device cannot replace cloud with edited empty data")
+    check(CloudBackupPolicy.matches(newer, connectionsBackup), "ordinary playback and setting changes do not rewrite connection backup")
+    check(!CloudBackupPolicy.matches(changedConnection, connectionsBackup), "password change triggers connection backup")
+}
+try testCloudBackupPolicy()
+
+func testConnectionMerge() throws {
+    let other = SMBServer(name: "Other", host: "other.local", username: "someone")
+    var target = makeSnapshot(library, passwords: [edited.id: "old"])
+    target.config.upsert(other)
+    target.passwords[other.id] = "other-pass"
+    var changed = edited
+    changed.host = "new-host.local"
+    let new = SMBServer(name: "Guest", host: "guest.local")
+    let source = makeSnapshot(AppConfig(servers: [changed, new]), passwords: [changed.id: "new-pass", new.id: ""])
+    let incoming = try ConfigBackup.decode(ConfigBackup.encode(source, scope: .connections))
+    let merged = incoming.restoring(over: target)
+    var expectedConfig = target.config
+    expectedConfig.upsert(changed); expectedConfig.upsert(new)
+    check(merged.config == expectedConfig, "connection import updates by UUID without replacing other business data")
+    check(merged.passwords[changed.id] == "new-pass" && merged.passwords[other.id] == "other-pass" && merged.passwords[new.id] == "", "connection import adds and updates credentials including guest empty password")
+    check(merged.config.video(movieA)?.id == videoA && merged.config.favorites() == target.config.favorites(), "connection import preserves video associations and favorites")
+    check(merged.config.lastDirectory == target.config.lastDirectory && merged.config.settings == target.config.settings, "connection import preserves navigation and settings")
+}
+try testConnectionMerge()
+
+func testBadBackupDocuments() throws {
+    func rejected(_ object: [String: Any]) -> Bool {
+        (try? ConfigBackup.decode(JSONSerialization.data(withJSONObject: object))) == nil
+    }
+    var bad = connectionsJSON
+    bad["passwords"] = [String: String]()
+    check(rejected(bad), "missing password entry rejected")
+    bad = connectionsJSON; bad["passwords"] = [edited.id.uuidString: "p", UUID().uuidString: "orphan"]
+    check(rejected(bad), "orphan password entry rejected")
+    bad = connectionsJSON; bad["passwords"] = ["not-a-uuid": "p"]
+    check(rejected(bad), "invalid password identity rejected")
+    bad = connectionsJSON; bad["passwords"] = [edited.id.uuidString: "p", edited.id.uuidString.lowercased(): "p2"]
+    check(rejected(bad), "duplicate credential UUID spelling rejected")
+    bad = connectionsJSON; bad["scope"] = "full"
+    check(rejected(bad), "wrong scope rejected")
+    bad = connectionsJSON; bad["servers"] = (connectionsJSON["servers"] as! [[String: Any]]) + (connectionsJSON["servers"] as! [[String: Any]])
+    check(rejected(bad), "duplicate server UUID rejected")
+    bad = connectionsJSON; var servers = bad["servers"] as! [[String: Any]]; servers[0]["host"] = ""; bad["servers"] = servers
+    check(rejected(bad), "invalid SMB server rejected")
+    bad = connectionsJSON; bad["config"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(library))
+    check(rejected(bad), "ambiguous mixed backup payload rejected")
+    check((try? ConfigBackup.decode(JSONEncoder().encode(library))) == nil, "unsupported old manual backup is rejected")
+}
+try testBadBackupDocuments()
+
+@MainActor func testStore() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let disk = ConfigDisk(directory: directory)
+    let store = ConfigStore(directory: directory)
+    check(store.isReadable && store.snapshot.modifiedAt == nil, "new store is empty and ready for restore")
+    try store.restoreBackup(fullBackup, preserveCloudDate: true)
+    check(store.snapshot.modifiedAt == fullBackup.snapshot.modifiedAt, "automatic cloud restore preserves the original data timestamp")
+    let revision = store.restoreRevision
+    check(store.config == recovered && store.password(for: edited.id) == librarySnapshot.passwords[edited.id], "full store restore updates observable config and password")
+    let restored = try disk.load()
+    check(restored == store.snapshot && restored.modifiedAt != nil, "confirmed restore immediately commits full snapshot")
+    store.update { $0.settings.seekInterval = 30 }
+    try store.saveServer(edited, password: "changed-only")
+    check(store.password(for: edited.id) == "changed-only" && store.config.settings.seekInterval == 30, "password-only edit preserves queued preferences")
+    check(try! disk.load() == store.snapshot, "server write is barrier after prior settings update")
+    let unchanged = store.snapshot
+    try store.saveServer(edited, password: "changed-only")
+    check(store.snapshot == unchanged, "no-op edit does not create another checkpoint")
+    let beforeMerge = store.config
+    try store.restoreBackup(connectionsBackup)
+    check(store.config == beforeMerge && store.password(for: edited.id) == librarySnapshot.passwords[edited.id] && store.restoreRevision != revision, "connection restore changes credentials and publishes revision without replacing library")
+    let exported = try ConfigBackup.decode(store.exportBackup(scope: .full))
+    check(exported.snapshot.config == store.config.portableCopy() && exported.snapshot.passwords == store.snapshot.passwords, "export reads latest in-memory snapshot")
+    try store.removeServer(edited.id)
+    check(store.config.servers.isEmpty && store.snapshot.passwords.isEmpty && !store.config.videos.contains { $0.reference.serverID == edited.id }, "server removal removes matching credentials and associated remote records")
+    check(try! disk.load() == store.snapshot, "server removal is one atomic transaction")
+    store.update { $0.settings.seekInterval = 60 }
+    try store.restoreBackup(fullBackup)
+    store.flush()
+    check(try! disk.load() == store.snapshot && store.config.settings.seekInterval == library.settings.seekInterval, "restore barrier defeats queued stale settings")
+    try Data("broken".utf8).write(to: directory.appendingPathComponent("state.json"))
+    let broken = ConfigStore(directory: directory)
+    check(!broken.isReadable && (try? broken.exportBackup(scope: .full)) == nil, "unreadable data cannot export a blank replacement")
+    check((try? broken.restoreBackup(connectionsBackup)) == nil, "connection restore cannot erase unreadable library")
+    try broken.restoreBackup(fullBackup)
+    check(broken.isReadable && broken.config == recovered && broken.snapshot.passwords == fullBackup.snapshot.passwords, "full backup repairs unreadable storage")
+}
+try MainActor.assumeIsolated { try testStore() }
+
+@MainActor func testFailedCommit() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = ConfigStore(directory: directory)
+    try store.saveServer(edited, password: "original")
+    let before = store.snapshot
+    try FileManager.default.removeItem(at: directory)
+    try Data("not a directory".utf8).write(to: directory)
+    check((try? store.saveServer(edited, password: "new")) == nil && store.snapshot == before, "failed atomic server save cannot change the live password")
+    check((try? store.restoreBackup(fullBackup)) == nil && store.snapshot == before, "failed restore cannot replace live configuration or credentials")
+}
+try MainActor.assumeIsolated { try testFailedCommit() }
 // Gallery order, file recognition, and portable image preferences.
 let photo2 = MediaItem(reference: .smb(serverID: server.id, share: "Videos", path: "Photo2.gif"), kind: .image, size: 10)
 let photo3 = MediaItem(reference: .smb(serverID: server.id, share: "Videos", path: "Photo3.heic"), kind: .image, size: 20)
@@ -320,7 +525,7 @@ check(longGIF.frames.reduce(0) { $0 + $1.slots } <= 720 && GIFTimeline(delays: [
 var imageConfig = recovered
 imageConfig.settings.browserLayout = .grid
 imageConfig.settings.imageOrientation = .automatic
-let restoredImages = try ConfigBackup.decode(ConfigBackup.encode(imageConfig))
+let restoredImages = try fullRoundTrip(imageConfig)
 check(restoredImages.settings.browserLayout == .grid && restoredImages.settings.imageOrientation == .automatic && restoredImages == imageConfig, "portable backup retains image and grid preferences")
 check(Preferences().browserLayout == .list && Preferences().imageOrientation == .portrait && Preferences().orientation == .portrait, "portrait and list defaults")
 // Native playback reconciliation: a buffering event must not override an advancing clock.
@@ -405,13 +610,12 @@ check(customKey == VideoCoverKey(item: customized.mediaItem, record: customized)
 var regenerated = customized; regenerated.setCover(at: nil)
 check(VideoCoverKey(item: first, record: regenerated) != autoCover, "manual regeneration invalidates prior automatic cache")
 watchConfig.settings.watchFilter = .watched
-let watchBackup = try ConfigBackup.encode(watchConfig)
-let restoredWatch = try ConfigBackup.decode(watchBackup)
+let restoredWatch = try fullRoundTrip(watchConfig)
 check(restoredWatch == watchConfig && restoredWatch.settings.videoWatchFilter == .watched, "complete JSON roundtrip preserves watch state cover time and filter")
 check(restoredWatch.video(first.reference)?.coverTime == 24 && restoredWatch.video(manual.reference)?.isCompleted == true, "portable backup retains chosen cover and completed history")
 var malformedCover = watchConfig
 malformedCover.updateVideo(watchedID) { $0.coverTime = -2 }
-check((try? ConfigBackup.decode(ConfigBackup.encode(malformedCover))) == nil, "invalid custom cover time rejected by backup validation")
+check((try? ConfigBackup.decode(externalFullBackup(malformedCover))) == nil, "invalid custom cover time rejected by backup validation")
 // Interaction and network preferences are portable; old optional values use defaults.
 check(Preferences().hideDelay == 5 && Preferences().hapticsEnabled, "five-second auto-hide and haptics defaults")
 check(Preferences().cacheSeconds == 5 && Preferences().networkSpeedEnabled && Preferences().bufferStatusEnabled, "network defaults")
@@ -421,13 +625,13 @@ newPrefs.settings.hapticFeedback = false
 newPrefs.settings.networkCacheSeconds = 15
 newPrefs.settings.showNetworkSpeed = false
 newPrefs.settings.showBufferStatus = false
-let prefsBack = try ConfigBackup.decode(ConfigBackup.encode(newPrefs))
+let prefsBack = try fullRoundTrip(newPrefs)
 check(prefsBack == newPrefs && prefsBack.settings.hideDelay == 8 && !prefsBack.settings.hapticsEnabled && prefsBack.settings.cacheSeconds == 15 && !prefsBack.settings.networkSpeedEnabled && !prefsBack.settings.bufferStatusEnabled, "all interaction and cache settings round-trip")
 var invalidPrefs = newPrefs
 invalidPrefs.settings.networkCacheSeconds = 999
-check((try? ConfigBackup.decode(ConfigBackup.encode(invalidPrefs))) == nil, "invalid cache duration rejected")
+check((try? ConfigBackup.decode(externalFullBackup(invalidPrefs))) == nil, "invalid cache duration rejected")
 invalidPrefs = newPrefs; invalidPrefs.settings.controlHideSeconds = 0
-check((try? ConfigBackup.decode(ConfigBackup.encode(invalidPrefs))) == nil, "invalid auto-hide duration rejected")
+check((try? ConfigBackup.decode(externalFullBackup(invalidPrefs))) == nil, "invalid auto-hide duration rejected")
 var meter = NetworkReadMeter()
 check(meter.observe(bytes: 10, at: 1) == nil, "first input count establishes baseline")
 check(meter.observe(bytes: 2_000_010, at: 2) == 2_000_000, "measured network bytes per second")
@@ -440,12 +644,42 @@ do {
     defer { try? FileManager.default.removeItem(at: writerDir) }
     let disk = ConfigDisk(directory: writerDir)
     let writer = ConfigWriter(disk: disk)
-    writer.submit(watchConfig) { _ in }
-    writer.submit(newPrefs) { _ in }
+    writer.submit(makeSnapshot(watchConfig, passwords: [server.id: "old"])) { _ in }
+    writer.submit(makeSnapshot(newPrefs, passwords: [server.id: "new"])) { _ in }
     writer.flush()
-    check(try! disk.loadConfig() == newPrefs, "ordered background writes persist latest snapshot")
-    writer.submit(newPrefs) { _ in }
-    try writer.restore(watchConfig)
-    check(try! disk.loadConfig() == watchConfig, "restore barrier prevents stale writes replacing restored data")
+    check(try! disk.load() == makeSnapshot(newPrefs, passwords: [server.id: "new"]), "ordered background writes persist latest snapshot")
+    writer.submit(makeSnapshot(newPrefs, passwords: [server.id: "new"])) { _ in }
+    try writer.restore(makeSnapshot(watchConfig, passwords: [server.id: "restored"]))
+    check(try! disk.load() == makeSnapshot(watchConfig, passwords: [server.id: "restored"]), "restore barrier prevents stale writes replacing restored data")
 }
+// Audio switching is asynchronous: a setter is not proof of selection.
+var selection = AudioTrackSelection()
+selection.begin(1, userInitiated: true)
+check(selection.command(available: [2], at: 0) == nil && selection.result == nil, "audio waits for discovery")
+let firstAudio = selection.command(available: [1, 2], at: 1)!
+check(selection.command(available: [1, 2], at: 1.1) == nil, "audio dispatches once")
+selection.observe(current: 1, at: 1.2)
+check(selection.result == nil, "audio cannot confirm before setter executes")
+selection.didExecute(firstAudio, current: 2, at: 2)
+check(selection.pending?.id == 1 && selection.result == nil, "audio waits for native selection")
+selection.observe(current: 1, at: 3)
+check(selection.result?.confirmed == true && selection.pending == nil, "audio confirms actual selected ID")
+selection.begin(2, userInitiated: true)
+let secondAudio = selection.command(available: [1, 2], at: 4)!
+selection.begin(1, userInitiated: true)
+let thirdAudio = selection.command(available: [1, 2], at: 4.1)!
+selection.didExecute(secondAudio, current: 2, at: 4.2)
+check(selection.pending == thirdAudio && selection.result == nil, "superseded audio callback cannot change latest selection")
+selection.didExecute(thirdAudio, current: 2, at: 5)
+selection.observe(current: 2, at: 9.99)
+check(selection.result == nil, "audio confirmation allows native delay")
+selection.observe(current: 2, at: 10)
+check(selection.result?.confirmed == false && selection.pending == nil, "audio timeout does not claim success")
+selection.begin(9, userInitiated: false)
+check(selection.command(available: [], at: 20) == nil && selection.result == nil, "saved audio waits for tracks")
+check(selection.command(available: [1, 2], at: 25) == nil && selection.result?.confirmed == false && selection.result?.request.userInitiated == false, "missing saved audio ends discovery")
+selection.begin(2, userInitiated: true)
+let fourthAudio = selection.command(available: [1, 2], at: 30)!
+selection.didExecute(fourthAudio, current: 2, at: 30.1)
+check(selection.result?.confirmed == true && selection.result?.request.id == 2, "audio already selected confirms immediately")
 print("All core tests passed.")

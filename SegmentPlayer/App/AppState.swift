@@ -15,12 +15,26 @@ enum MediaPresentation: Identifiable {
 
 @MainActor @Observable
 final class AppState {
-    let store = ConfigStore()
+    let store: ConfigStore
+    let cloud: CloudBackup
+
+    init() {
+        let store = ConfigStore()
+        self.store = store
+        cloud = CloudBackup(store: store)
+    }
     let imageLoader = ImageLoader()
     let coverLoader = VideoCoverLoader()
     private(set) var presentation: MediaPresentation?
     var errorMessage: String?
     @ObservationIgnored private var retiringCount = 0
+
+    /// Restored server addresses or media references can reuse IDs; invalidate old previews.
+    func refreshAfterRestore() async {
+        await imageLoader.clear()
+        do { try await coverLoader.clear() }
+        catch { errorMessage = "清除旧封面缓存失败：\(error.localizedDescription)" }
+    }
 
     func client(for id: UUID) throws -> SMBClient {
         guard let server = store.config.server(id) else { throw AppFailure("找不到此服务器，请重新添加。") }

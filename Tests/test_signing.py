@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Scripts"))
 from build_signed_ipa import (DEFAULT_BUNDLE_ID, SigningError, archive_signing_settings,
-                              export_options, profile_config, select_identity, secret_bytes, verify_app, verify_signer)
+                              export_options, profile_config, select_identity, secret_bytes, verify_app, verify_signer,
+                              cloud_config, cloud_container, verify_cloud_signing, CLOUD_SERVICES, CLOUD_IDS, UBIQUITY_IDS)
 import plistlib
 import tempfile
 
@@ -31,6 +32,70 @@ def profile(debugging=False, pattern=None):
 
 
 class SigningConfigurationTests(unittest.TestCase):
+    def test_no_icloud_permissions(self):
+        cfg = profile_config(profile(), now=NOW)
+        self.assertEqual(cfg["cloud_entitlements"], {})
+        self.assertEqual(cloud_container(cfg), "")
+        self.assertIn("SEGMENT_CLOUD_ENTITLEMENTS=", archive_signing_settings(cfg, "Identity"))
+        self.assertIn("SEGMENT_CLOUD_CONTAINER=", archive_signing_settings(cfg, "Identity"))
+        verify_cloud_signing({}, {}, cfg)
+
+    def test_cloud_documents_permissions(self):
+        p = profile()
+        container = f"iCloud.{DEFAULT_BUNDLE_ID}"
+        p["Entitlements"].update({CLOUD_SERVICES: ["CloudDocuments", "CloudKit"], CLOUD_IDS: [container], UBIQUITY_IDS: [container]})
+        cfg = profile_config(p, now=NOW)
+        expected = {CLOUD_SERVICES: ["CloudDocuments"], CLOUD_IDS: [container], UBIQUITY_IDS: [container]}
+        self.assertEqual(cfg["cloud_entitlements"], expected)
+        self.assertEqual(cloud_container(cfg), container)
+        with self.assertRaises(SigningError):
+            archive_signing_settings(cfg, "Identity")
+        args = archive_signing_settings(cfg, "Identity", Path("/tmp/App.entitlements"))
+        self.assertIn("SEGMENT_CLOUD_ENTITLEMENTS=/tmp/App.entitlements", args)
+        self.assertIn(f"SEGMENT_CLOUD_CONTAINER={container}", args)
+        verify_cloud_signing({"SegmentPlayerCloudContainer": container}, expected, cfg)
+
+    def test_cloudkit_only_or_missing_container_is_not_documents(self):
+        c = "iCloud.example.test"
+        cases = [{CLOUD_SERVICES: ["CloudKit"], CLOUD_IDS: [c], UBIQUITY_IDS: [c]},
+                 {CLOUD_SERVICES: ["CloudDocuments"], CLOUD_IDS: [c]},
+                 {CLOUD_SERVICES: ["CloudDocuments"], UBIQUITY_IDS: [c]},
+                 {CLOUD_SERVICES: ["CloudDocuments"], CLOUD_IDS: [c], UBIQUITY_IDS: ["iCloud.different"]},
+                 {CLOUD_SERVICES: "CloudDocuments", CLOUD_IDS: [c], UBIQUITY_IDS: [c]}]
+        for ent in cases:
+            with self.subTest(ent=ent):
+                self.assertEqual(cloud_config(ent, DEFAULT_BUNDLE_ID, True), {})
+
+    def test_cloud_wildcard_is_not_a_concrete_container(self):
+        c = "iCloud.example.test"
+        ent = {CLOUD_SERVICES: ["CloudDocuments"], CLOUD_IDS: ["iCloud.*"], UBIQUITY_IDS: ["iCloud.*"]}
+        self.assertEqual(cloud_config(ent, DEFAULT_BUNDLE_ID, True), {})
+        ent[UBIQUITY_IDS] = [c]
+        self.assertEqual(cloud_config(ent, DEFAULT_BUNDLE_ID, True)[CLOUD_IDS], [c])
+        self.assertEqual(cloud_config(ent, DEFAULT_BUNDLE_ID, False), {})
+
+    def test_cloud_prefers_matching_bundle_container(self):
+        preferred = f"iCloud.{DEFAULT_BUNDLE_ID}"
+        ent = {CLOUD_SERVICES: ["CloudDocuments"], CLOUD_IDS: ["iCloud.other", preferred], UBIQUITY_IDS: [preferred, "iCloud.other"]}
+        self.assertEqual(cloud_config(ent, DEFAULT_BUNDLE_ID, True)[CLOUD_IDS], [preferred])
+        # Without a preferred match, don't silently select among unrelated containers.
+        self.assertEqual(cloud_config(ent, "different.bundle", True), {})
+
+    def test_cloud_verify_rejects_missing_wrong_or_unexpected_entitlements(self):
+        p = profile()
+        container = f"iCloud.{DEFAULT_BUNDLE_ID}"
+        p["Entitlements"].update({CLOUD_SERVICES: ["CloudDocuments"], CLOUD_IDS: [container], UBIQUITY_IDS: [container]})
+        cfg = profile_config(p, now=NOW)
+        info = {"SegmentPlayerCloudContainer": container}
+        signed = cfg["cloud_entitlements"]
+        for wrong in ({}, signed | {UBIQUITY_IDS: ["iCloud.other"]}, signed | {CLOUD_SERVICES: ["CloudKit"]}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(SigningError, "Signed iCloud entitlement"):
+                verify_cloud_signing(info, wrong, cfg)
+        with self.assertRaisesRegex(SigningError, "container setting"):
+            verify_cloud_signing({}, signed, cfg)
+        with self.assertRaisesRegex(SigningError, "Signed iCloud entitlement"):
+            verify_cloud_signing({}, signed, profile_config(profile(), now=NOW))
+
     def test_ad_hoc(self):
         cfg = profile_config(profile(), now=NOW)
         self.assertEqual(cfg["method"], "release-testing")
@@ -81,7 +146,7 @@ class SigningConfigurationTests(unittest.TestCase):
                 (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": actual_id,
                                                                  "CFBundleShortVersionString": "0.0.0"}))
                 with self.assertRaisesRegex(SigningError, expected_error):
-                    verify_app(app, cfg, HASH, "2.2.5", Path(temp))
+                    verify_app(app, cfg, HASH, "2.3.0", Path(temp))
 
     def test_invalid_explicit_identifier(self):
         for suffix in ("", "app..example", "app/example", "app.example ", "app.例子"):
@@ -93,6 +158,8 @@ class SigningConfigurationTests(unittest.TestCase):
         release = next(line for line in project.splitlines() if "CODE_SIGN_STYLE = Manual;" in line)
         self.assertIn('PRODUCT_BUNDLE_IDENTIFIER = "$(SEGMENT_SIGNING_BUNDLE_ID)";', release)
         self.assertIn(f"SEGMENT_SIGNING_BUNDLE_ID = {DEFAULT_BUNDLE_ID};", release)
+        self.assertIn('CODE_SIGN_ENTITLEMENTS = "$(SEGMENT_CLOUD_ENTITLEMENTS)";', release)
+        self.assertIn('SEGMENT_CLOUD_CONTAINER = "";', release)
 
     def test_distinct_app_prefix(self):
         p = profile(pattern=f"ZYXWV98765.{DEFAULT_BUNDLE_ID}")

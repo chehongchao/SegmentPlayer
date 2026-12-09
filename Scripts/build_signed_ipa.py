@@ -18,6 +18,9 @@ import uuid
 
 DEFAULT_BUNDLE_ID = "org.segmentplayer.ios"
 ROOT = Path(__file__).resolve().parents[1]
+CLOUD_SERVICES = "com.apple.developer.icloud-services"
+CLOUD_IDS = "com.apple.developer.icloud-container-identifiers"
+UBIQUITY_IDS = "com.apple.developer.ubiquity-container-identifiers"
 
 
 class SigningError(RuntimeError):
@@ -75,6 +78,48 @@ def resolve_bundle_id(pattern, default_bundle_id):
     return bundle_id
 
 
+def cloud_config(entitlements, bundle_id, explicit_app_id):
+    """Use only a concrete container authorized for Documents by both entitlement lists.
+
+    Do not invent/register containers or enable CloudKit. Wildcard App IDs, wildcard-only
+    container lists and ambiguous unrelated containers cannot establish this capability.
+    """
+    def strings(key):
+        values = entitlements.get(key, [])
+        return [v for v in values if isinstance(v, str)] if isinstance(values, list) else []
+
+    if not explicit_app_id or "CloudDocuments" not in strings(CLOUD_SERVICES):
+        return {}
+    cloud, ubiquity = strings(CLOUD_IDS), strings(UBIQUITY_IDS)
+    candidates = {v for v in cloud + ubiquity
+                  if re.fullmatch(r"iCloud\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*", v)
+                  and any(profile_allows(p, v) for p in cloud)
+                  and any(profile_allows(p, v) for p in ubiquity)}
+    preferred = f"iCloud.{bundle_id}"
+    if preferred in candidates:
+        container = preferred
+    elif len(candidates) == 1:
+        container = next(iter(candidates))
+    else:
+        return {}
+    return {CLOUD_SERVICES: ["CloudDocuments"], CLOUD_IDS: [container], UBIQUITY_IDS: [container]}
+
+
+def cloud_container(config):
+    return config["cloud_entitlements"].get(UBIQUITY_IDS, [""])[0]
+
+
+def verify_cloud_signing(info, signed, config):
+    expected = config["cloud_entitlements"]
+    require(info.get("SegmentPlayerCloudContainer", "") == cloud_container(config),
+            "Exported IPA iCloud container setting is incorrect.")
+    for key in (CLOUD_SERVICES, CLOUD_IDS, UBIQUITY_IDS):
+        actual = signed.get(key, [])
+        require(isinstance(actual, list) and all(isinstance(x, str) for x in actual)
+                and set(actual) == set(expected.get(key, [])),
+                f"Signed iCloud entitlement does not match authorized configuration: {key}")
+
+
 def profile_config(profile, default_bundle_id=DEFAULT_BUNDLE_ID, now=None):
     """Read only the fields needed for manual Xcode signing; do not log device IDs."""
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -109,6 +154,7 @@ def profile_config(profile, default_bundle_id=DEFAULT_BUNDLE_ID, now=None):
     require(bool(certs), "Provisioning profile contains no signing certificates.")
     return {"team": team, "uuid": profile_uuid, "bundle_id": bundle_id, "app_id": app_id, "debugging": debugging,
             "method": "debugging" if debugging else "release-testing",
+            "cloud_entitlements": cloud_config(ent, bundle_id, "*" not in pattern),
             "certificate_hashes": {hashlib.sha1(cert).hexdigest().upper() for cert in certs}}
 
 
@@ -129,11 +175,15 @@ def export_options(config, identity):
             "manageAppVersionAndBuildNumber": False, "stripSwiftSymbols": True}
 
 
-def archive_signing_settings(config, identity_name):
+def archive_signing_settings(config, identity_name, entitlements_path=None):
+    require(not config["cloud_entitlements"] or entitlements_path is not None,
+            "iCloud authorization requires an app entitlements file.")
     return [f"SEGMENT_SIGNING_BUNDLE_ID={config['bundle_id']}",
             f"SEGMENT_SIGNING_TEAM={config['team']}",
             f"SEGMENT_SIGNING_IDENTITY={identity_name}",
-            f"SEGMENT_SIGNING_PROFILE={config['uuid']}"]
+            f"SEGMENT_SIGNING_PROFILE={config['uuid']}",
+            f"SEGMENT_CLOUD_CONTAINER={cloud_container(config)}",
+            f"SEGMENT_CLOUD_ENTITLEMENTS={entitlements_path or ''}"]
 
 
 def decode_profile(path):
@@ -168,6 +218,7 @@ def verify_app(app, config, identity, version, work):
     require(signed.get("application-identifier") == config["app_id"], "Signed application identifier is incorrect.")
     require(signed.get("com.apple.developer.team-identifier") == config["team"], "Signed team identifier is incorrect.")
     require(signed.get("get-task-allow", False) == config["debugging"], "Signed profile type is incorrect.")
+    verify_cloud_signing(info, signed, config)
     verify_signer(app, identity, work)
 
 
@@ -206,6 +257,13 @@ def build():
             config = profile_config(decode_profile(profile_path))
             print(f"Provisioning profile is compatible; Bundle ID: {config['bundle_id']}; "
                   f"Xcode export method: {config['method']}.", flush=True)
+            cloud_entitlements = None
+            if config["cloud_entitlements"]:
+                cloud_entitlements = work / "SegmentPlayer.entitlements"
+                cloud_entitlements.write_bytes(plistlib.dumps(config["cloud_entitlements"]))
+                print("iCloud Documents authorized; enabling automatic backups.", flush=True)
+            else:
+                print("No unambiguous authorized iCloud Documents container; manual backup remains available.", flush=True)
             previous_keychains = shlex.split(run("Read keychain search list", "security", "list-keychains", "-d", "user", capture=True).decode())
             run("Create temporary keychain", "security", "create-keychain", "-p", keychain_password, keychain)
             run("Set keychain lifetime", "security", "set-keychain-settings", "-lut", "21600", keychain)
@@ -235,7 +293,7 @@ def build():
                 "-configuration", "Release", "-sdk", "iphoneos", "-destination", "generic/platform=iOS",
                 "-clonedSourcePackagesDirPath", runner / "SegmentPackages", "-derivedDataPath", runner / "SegmentBuild",
                 "-archivePath", archive, "ENABLE_USER_SCRIPT_SANDBOXING=NO", "COMPILER_INDEX_STORE_ENABLE=NO",
-                "ONLY_ACTIVE_ARCH=NO", *archive_signing_settings(config, identity_name),
+                "ONLY_ACTIVE_ARCH=NO", *archive_signing_settings(config, identity_name, cloud_entitlements),
                 "archive", log=runner / "xcodebuild.log")
             require((archive / "Products/Applications/SegmentPlayer.app/Frameworks/AMSMB2.framework/AMSMB2").is_file(),
                     "AMSMB2 was not embedded by the Xcode Embed Frameworks phase.")

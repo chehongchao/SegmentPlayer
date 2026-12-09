@@ -352,13 +352,14 @@ private struct DirectoryBrowserView: View {
     }
     @MainActor private func load() async {
         let token = UUID()
+        let restoreRevision = app.store.restoreRevision
         generation = token
         loading = true
         errorMessage = nil
         defer { if generation == token { loading = false } }
         do {
             let result = try await app.client(for: location.serverID).list(location)
-            guard generation == token else { return }
+            guard generation == token, restoreRevision == app.store.restoreRevision, !Task.isCancelled else { return }
             entries = result
             app.updateVideoMetadata(result)
         } catch is CancellationError {} catch {

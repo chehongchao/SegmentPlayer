@@ -35,7 +35,7 @@ struct VLCTrack: Identifiable, Equatable {
 /// Owns the only video engine. The view and the interval scheduler never access libVLC directly.
 @MainActor @Observable
 final class VLCPlayerEngine {
-    @ObservationIgnored private let player = VLCMediaPlayer()
+    @ObservationIgnored private let player = SPCreatePlaybackPlayer()
     // Only primitive native controls/queries use this queue. VLCKit's cached state/time,
     // media object assignment, and UIKit drawable ownership remain on the main actor.
     @ObservationIgnored private let commands = DispatchQueue(label: "SegmentPlayer.vlc.commands", qos: .userInitiated)
@@ -68,10 +68,10 @@ final class VLCPlayerEngine {
     private(set) var networkReading: Double?
     private(set) var networkCache: Int?
     private(set) var frameAvailable = false
-    @ObservationIgnored private var desiredAudio: Int32?
+    @ObservationIgnored private var audioSelection = AudioTrackSelection()
+    @ObservationIgnored private var audioRequestRevision = UUID()
     @ObservationIgnored private var desiredSubtitle: Int32 = -1
     @ObservationIgnored private var desiredSubtitleDelay: Double = 0
-    @ObservationIgnored private var appliedAudio = false
     @ObservationIgnored private var appliedSubtitle = false
     @ObservationIgnored private var appliedAspect = false
 
@@ -88,6 +88,8 @@ final class VLCPlayerEngine {
     private(set) var audioTracks: [VLCTrack] = []
     private(set) var subtitleTracks: [VLCTrack] = []
     private(set) var audioID: Int32?
+    private(set) var pendingAudioID: Int32?
+    private(set) var audioSelectionResult: AudioTrackSelection.Result?
     private(set) var subtitleID: Int32 = -1
     private(set) var errorMessage: String?
 
@@ -121,7 +123,11 @@ final class VLCPlayerEngine {
         networkCache = request.smbServer == nil ? nil : request.cacheSeconds
         let media = request.makeMedia()
         activeMedia = media
-        desiredAudio = audioID
+        audioSelection = AudioTrackSelection()
+        audioRequestRevision = UUID()
+        if let audioID { audioSelection.begin(audioID, userInitiated: false) }
+        publishAudioSelection()
+        SPAppendPlaybackAudioLog(player, "Open media; saved audio ID: \(audioID.map(String.init) ?? "none")")
         desiredSubtitle = subtitleID
         desiredSubtitleDelay = subtitleDelay
         pendingResume = request.resumeAt > 0 && request.resumeAt.isFinite ? request.resumeAt : nil
@@ -208,9 +214,8 @@ final class VLCPlayerEngine {
             fail("打开视频超时，请检查电脑和 SMB 连接。")
             return
         }
-        if didStart && now.timeIntervalSince(lastTrackRefresh) > (appliedAspect && appliedSubtitle && (desiredAudio == nil || appliedAudio) ? 8 : 2) && status != .ended {
+        if didStart && now.timeIntervalSince(lastTrackRefresh) > (pendingAudioID != nil ? 0.35 : (appliedAspect && appliedSubtitle && !audioTracks.isEmpty ? 8 : 2)) && status != .ended {
             refreshTracks()
-            lastTrackRefresh = now
         }
         if didStart, seekable, duration > 0, let resume = pendingResume {
             pendingResume = nil
@@ -327,10 +332,57 @@ final class VLCPlayerEngine {
     }
 
     func selectAudio(_ id: Int32) {
-        desiredAudio = id
-        appliedAudio = false
-        if ready { refreshTracks() }
+        guard ready, status != .ended, audioTracks.contains(where: { $0.id == id }) else { return }
+        audioSelection.begin(id, userInitiated: true)
+        audioRequestRevision = UUID()
+        publishAudioSelection()
+        applyPendingAudioSelection()
     }
+
+    /// Manual selection sends a command immediately; discovery is only needed for
+    /// a restored ID when a new video's tracks have not appeared yet.
+    private func applyPendingAudioSelection() {
+        guard ready, let request = audioSelection.command(available: audioTracks.map(\.id),
+                                                            at: ProcessInfo.processInfo.systemUptime) else {
+            publishAudioSelection()
+            return
+        }
+        let token = generation
+        SPAppendPlaybackAudioLog(player, "Request audio ID \(request.id)")
+        send { [weak self] native in
+            if native.currentAudioTrackIndex != request.id { native.currentAudioTrackIndex = request.id }
+            let current = native.currentAudioTrackIndex
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, !self.retiring,
+                      self.audioSelection.pending == request else { return }
+                self.updateActualAudio(current)
+                self.audioSelection.didExecute(request, current: self.audioID, at: ProcessInfo.processInfo.systemUptime)
+                self.publishAudioSelection()
+                self.lastTrackRefresh = .distantPast
+            }
+        }
+    }
+
+    private func updateActualAudio(_ current: Int32) {
+        let newID = audioTracks.contains(where: { $0.id == current }) ? current : nil
+        if audioID != newID {
+            audioID = newID
+            SPAppendPlaybackAudioLog(player, "Actual audio ID: \(newID.map(String.init) ?? "none")")
+        }
+    }
+
+    private func publishAudioSelection() {
+        let pending = audioSelection.pending?.id
+        if pendingAudioID != pending { pendingAudioID = pending }
+        if audioSelectionResult != audioSelection.result {
+            audioSelectionResult = audioSelection.result
+            if let result = audioSelection.result {
+                SPAppendPlaybackAudioLog(player, "Audio ID \(result.request.id): \(result.confirmed ? "selected" : "not confirmed")")
+            }
+        }
+    }
+
+    func audioDiagnosticReport() -> String { SPPlaybackAudioLog(player) }
     func selectSubtitle(_ id: Int32) {
         desiredSubtitle = id
         appliedSubtitle = false
@@ -343,7 +395,9 @@ final class VLCPlayerEngine {
     private func refreshTracks() {
         guard !trackQueryInFlight, !openingNative, !retiring else { return }
         trackQueryInFlight = true
+        lastTrackRefresh = Date()
         let token = generation
+        let audioRevision = audioRequestRevision
         send { [weak self] native in
             let audio = Self.makeTracks(native.audioTrackIndexes as? [NSNumber] ?? [], native.audioTrackNames as? [String] ?? [])
             let subtitles = Self.makeTracks(native.videoSubTitlesIndexes as? [NSNumber] ?? [], native.videoSubTitlesNames as? [String] ?? [])
@@ -352,24 +406,28 @@ final class VLCPlayerEngine {
             Task { @MainActor [weak self] in
                 guard let self, self.generation == token, !self.retiring else { return }
                 self.trackQueryInFlight = false
-                self.applyTracks(audio: audio, subtitles: subtitles, currentAudio: currentAudio, currentSubtitle: currentSubtitle)
+                self.applyTracks(audio: audio, subtitles: subtitles, currentAudio: currentAudio, currentSubtitle: currentSubtitle,
+                                 audioRevision: audioRevision)
             }
         }
     }
-    private func applyTracks(audio: [VLCTrack], subtitles: [VLCTrack], currentAudio: Int32, currentSubtitle: Int32) {
-        if audioTracks != audio { audioTracks = audio }
-        if subtitleTracks != subtitles { subtitleTracks = subtitles }
-        if !appliedAudio, let desiredAudio, audio.contains(where: { $0.id == desiredAudio }) {
-            send { $0.currentAudioTrackIndex = desiredAudio }
-            appliedAudio = true
+    private func applyTracks(audio: [VLCTrack], subtitles: [VLCTrack], currentAudio: Int32, currentSubtitle: Int32,
+                             audioRevision: UUID) {
+        if audioRevision == audioRequestRevision {
+            if audioTracks != audio {
+                audioTracks = audio
+                SPAppendPlaybackAudioLog(player, "Audio tracks: \(audio.map { "\($0.id): \($0.name)" }.joined(separator: ", "))")
+            }
+            updateActualAudio(currentAudio)
+            audioSelection.observe(current: audioID, at: ProcessInfo.processInfo.systemUptime)
+            applyPendingAudioSelection()
         }
+        if subtitleTracks != subtitles { subtitleTracks = subtitles }
         if !appliedSubtitle && (desiredSubtitle == -1 || subtitles.contains(where: { $0.id == desiredSubtitle })) {
             let id = desiredSubtitle, delay = Int((desiredSubtitleDelay * 1_000_000).rounded())
             send { native in native.currentVideoSubTitleIndex = id; native.currentVideoSubTitleDelay = delay }
             appliedSubtitle = desiredSubtitle == -1 || !subtitles.isEmpty
         }
-        let newAudio = audio.contains(where: { $0.id == currentAudio }) ? currentAudio : nil
-        if audioID != newAudio { audioID = newAudio }
         let newSubtitle = subtitles.contains(where: { $0.id == currentSubtitle && $0.id >= 0 }) ? currentSubtitle : -1
         if subtitleID != newSubtitle { subtitleID = newSubtitle }
         if desiredSubtitle == -1 && newSubtitle != -1 { appliedSubtitle = false }
@@ -423,7 +481,9 @@ final class VLCPlayerEngine {
         audioID = nil
         subtitleID = -1
         videoSize = .zero
-        appliedAudio = false
+        audioSelection = AudioTrackSelection()
+        audioRequestRevision = UUID()
+        publishAudioSelection()
         appliedSubtitle = false
         appliedAspect = false
         lastTrackRefresh = .distantPast
@@ -470,6 +530,9 @@ final class VLCPlayerEngine {
         if hasOpened { send { $0.stop() } }
         wantsPlayback = false
         seeking = false
+        audioSelection = AudioTrackSelection()
+        audioRequestRevision = UUID()
+        publishAudioSelection()
         status = .failed
         errorMessage = message
     }

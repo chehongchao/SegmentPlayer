@@ -10,3 +10,5 @@ void SPGenerateVideoCover(VLCMedia *media, double durationHint, double time, BOO
 BOOL SPCaptureVideoFrame(VLCMediaPlayer *player, NSString *path, int width, int height);
 
 NS_ASSUME_NONNULL_END
+
+#import "VLCAudioBridge.h"

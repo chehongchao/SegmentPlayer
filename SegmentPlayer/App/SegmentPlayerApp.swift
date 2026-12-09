@@ -23,6 +23,7 @@ struct SegmentPlayerApp: App {
 
 private struct RootView: View {
     let app: AppState
+    @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         TabView {
             FileBrowserView(app: app).id(app.store.restoreRevision).tabItem { Label("文件", systemImage: "folder") }
@@ -36,7 +37,16 @@ private struct RootView: View {
             case .images(let gallery): ImageBrowserView(app: app, gallery: gallery, close: { app.closeMedia() })
             }
         }
-        .onChange(of: app.store.restoreRevision) { _, _ in Task { await app.imageLoader.clear() } }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { app.cloud.activate() }
+            else if phase == .background { app.cloud.enterBackground() }
+        }
+        .onChange(of: app.store.snapshot.modifiedAt) { _, _ in app.cloud.localChanged() }
+        .onChange(of: app.presentation?.id) { _, id in if id == nil { app.cloud.mediaClosed() } }
+        .onChange(of: app.store.restoreRevision) { _, _ in
+            app.cloud.mediaClosed()
+            Task { await app.refreshAfterRestore() }
+        }
         .alert("提示", isPresented: Binding(get: { app.errorMessage != nil || app.store.errorMessage != nil }, set: { if !$0 { app.errorMessage = nil; app.store.errorMessage = nil } })) {
             Button("好", role: .cancel) { app.errorMessage = nil; app.store.errorMessage = nil }
         } message: { Text(app.errorMessage ?? app.store.errorMessage ?? "") }

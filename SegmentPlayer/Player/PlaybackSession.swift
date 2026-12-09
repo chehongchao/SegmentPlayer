@@ -85,6 +85,7 @@ final class PlaybackSession: Identifiable {
     func tick() {
         guard started, !closed else { return }
         engine.sample()
+        persistConfirmedAudio()
         if engine.status == .failed {
             if queue != nil || loop.range != nil || pendingInitialSegment != nil { stopLoop() }
             return
@@ -169,7 +170,7 @@ final class PlaybackSession: Identifiable {
         next.resumeAt = position
         next.speed = engine.speed
         next.aspect = engine.aspect
-        let audio = engine.audioID ?? record.audioTrackID
+        let audio = record.audioTrackID ?? engine.audioID
         engine.open(next, audioID: audio, subtitleID: subtitles.embeddedID, subtitleDelay: subtitles.embeddedDelay)
     }
     func setSpeed(_ value: Double) { engine.setSpeed(value) }
@@ -182,7 +183,14 @@ final class PlaybackSession: Identifiable {
         orientation = value
     }
     func selectAudio(_ id: Int32) {
+        persistConfirmedAudio()
         engine.selectAudio(id)
+    }
+    private func persistConfirmedAudio() {
+        guard let result = engine.audioSelectionResult, result.confirmed, result.request.userInitiated,
+              record.audioTrackID != result.request.id else { return }
+        let id = result.request.id
+        record.audioTrackID = id
         store.update { $0.updateVideo(record.id) { $0.audioTrackID = id } }
     }
     func synchronizeSubtitles() {
@@ -325,6 +333,7 @@ final class PlaybackSession: Identifiable {
     }
     /// Record actual playback, never just opening a file or generating a thumbnail.
     func checkpoint() {
+        persistConfirmedAudio()
         guard engine.ready, !engine.seeking, pendingInitialSegment == nil else { return }
         let duration = engine.duration
         let played = engine.playedSeconds
