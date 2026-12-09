@@ -22,7 +22,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 240
     env:
-      VERSION: '2.3.6'
+      VERSION: '2.3.7'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,17 +62,17 @@ jobs:
         with:
           path: build/vlckit-core
           key: vlc-core-${{ runner.os }}-${{ runner.arch }}-${{ steps.vlc-toolchain.outputs.fingerprint }}-${{ hashFiles('Scripts/vlc_core.py') }}
-      - name: Compile or validate VLC native archives
+      - name: Preflight tools and compile or reuse VLC native archives
         run: |
           set -euo pipefail
           python3 -B Scripts/build_vlckit.py prepare 2>&1 | tee "$RUNNER_TEMP/vlc-native.log"
-      - name: Save verified native VLC archive cache
+      - name: Save compiled native VLC archive cache
         if: steps.native-cache.outputs.cache-hit != 'true' && hashFiles('build/vlckit-core/manifest.json') != ''
         uses: actions/cache/save@v4
         with:
           path: build/vlckit-core
           key: vlc-core-${{ runner.os }}-${{ runner.arch }}-${{ steps.vlc-toolchain.outputs.fingerprint }}-${{ hashFiles('Scripts/vlc_core.py') }}
-      - name: Generate plugin files and package MobileVLCKit
+      - name: Validate native archives and package MobileVLCKit
         run: |
           set -euo pipefail
           python3 -B Scripts/build_vlckit.py package 2>&1 | tee "$RUNNER_TEMP/vlckit-build.log"

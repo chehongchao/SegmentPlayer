@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import vlc_core as core
 from vlc_core import (BuildError, CODEC_SYMBOLS, MIN_IOS, ROOT, require, run, sha256,
@@ -37,6 +38,25 @@ def device_binary(bundle: Path) -> Path:
     return folder / "MobileVLCKit"
 
 
+def verify_arm64(binary: Path):
+    # Apple's lipo consumes every argument after -verify_arch as an
+    # architecture name. The input path MUST come before that option.
+    run("xcrun", "lipo", binary, "-verify_arch", "arm64")
+
+
+def verify_native(prefix: Path):
+    archives = core.native_libraries(prefix)
+    for archive in archives:
+        # Some optional contrib archives contain no objects. Require arm64
+        # for all core/plugin libraries and the actual FFmpeg decoder.
+        if archive.parent != prefix / core.CONTRIB_DIR or archive.name == "libavcodec.a":
+            verify_arm64(archive)
+    avcodec = prefix / core.CONTRIB_DIR / "libavcodec.a"
+    core.verify_codec_symbols(run("xcrun", "nm", "-U", avcodec, capture=True))
+    verify_subtitle_position_binary(prefix / "lib/libvlccore.a")
+    print("VLC native architecture, decoder and subtitle checks passed.", flush=True)
+
+
 def verify_framework(bundle: Path) -> dict[str, str]:
     binary = device_binary(bundle)
     require((binary.parent / "Headers/MobileVLCKit.h").is_file() and
@@ -44,7 +64,7 @@ def verify_framework(bundle: Path) -> dict[str, str]:
             "Framework lacks public headers or module map.")
     verify_decoder_binary(binary)
     verify_subtitle_position_binary(binary)
-    run("xcrun", "lipo", "-verify_arch", "arm64", binary)
+    verify_arm64(binary)
     # The app's existing signing path expects an embedded dynamic framework.
     header = run("xcrun", "otool", "-hv", binary, capture=True)
     require(re.search(r"\bDYLIB\b", header), f"Not a dynamic framework: {binary}")
@@ -75,6 +95,33 @@ def plugin_entry(output: str, archive: Path) -> str:
              if re.fullmatch(r"_vlc_entry__[A-Za-z0-9_]+", line.strip())}
     require(len(names) == 1, f"Expected one static module entry in {archive.name}: {sorted(names)}")
     return next(iter(names))
+
+
+def preflight_native_tools():
+    """Exercise the actual Apple tools on a tiny iOS arm64 archive first.
+
+    Unit-test mocks cannot detect changes in lipo/nm command syntax. Run this
+    before an expensive native build, and share the production check helpers.
+    """
+    with tempfile.TemporaryDirectory(prefix="segment-vlc-tools-") as folder:
+        directory = Path(folder)
+        source = directory / "probe.c"
+        obj = directory / "probe.o"
+        archive = directory / "libprobe.a"
+        source.write_text(
+            "int ff_truehd_decoder = 1;\n"
+            "int ff_mlp_decoder = 1;\n"
+            "int ff_mlp_parser = 1;\n"
+            "int vlc_entry__segment_preflight(void) { return 0; }\n"
+        )
+        run("xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios" + MIN_IOS,
+            "-c", source, "-o", obj)
+        run("xcrun", "--sdk", "iphoneos", "ar", "rcs", archive, obj)
+        verify_arm64(archive)
+        core.verify_codec_symbols(run("xcrun", "nm", "-U", archive, capture=True))
+        entry = plugin_entry(run("xcrun", "nm", "-gUj", "-arch", "arm64", archive, capture=True), archive)
+        require(entry == "vlc_entry__segment_preflight", "Apple nm preflight returned the wrong symbol.")
+    print("Apple arm64 archive tool preflight passed.", flush=True)
 
 
 def generate_plugin_files(kit: Path) -> list[Path]:
@@ -190,6 +237,7 @@ def prepare():
     if validate_cached(build_identity(native)):
         print("Using validated TrueHD-enabled MobileVLCKit framework cache.", flush=True)
         return
+    preflight_native_tools()
     core.prepare_native(native)
 
 
@@ -200,6 +248,9 @@ def package():
         print("Using validated TrueHD-enabled MobileVLCKit framework cache.", flush=True)
         return
     require(core.validate_native(native), "Native VLC cache unavailable; run prepare first.")
+    # CI has already saved the content-checked checkpoint. If a diagnostic
+    # command or framework packaging fails, the next run can reuse it.
+    verify_native(core.NATIVE_CACHE / "arm64")
     # A fresh pinned source checkout provides all headers and the upstream
     # Xcode project; the compiled archive cache does not need build-host tools.
     work = ROOT / "build/vlckit-package"

@@ -1,4 +1,4 @@
-# SegmentPlayer · v2.3.6
+# SegmentPlayer · v2.3.7
 
 面向 iPhone / iPad 的个人媒体播放器，通过 SMB 连接 Windows 电脑。最低系统 iOS 17.0，使用 SwiftUI、Observation 和 MobileVLCKit；构建使用 GitHub Actions。包含 SMB 资源浏览、视频播放、图片浏览、字幕、跨视频精选队列及完整配置备份。
 
@@ -109,7 +109,7 @@ Vendor/         本地 MobileVLCKit CocoaPod 定义
 也支持直接指定路径、跳过确认的命令行用法：
 
 ```bash
-python Scripts/sync_git.py "SegmentPlayer-v2.3.6.zip" --repo "本地仓库目录" --yes
+python Scripts/sync_git.py "SegmentPlayer-v2.3.7.zip" --repo "本地仓库目录" --yes
 ```
 
 脚本仅接受 `chehongchao/SegmentPlayer` 仓库，拒绝低版本覆盖、未提交的本地更改、错误仓库或非快进拉取；不会强制推送、重置分支或自动丢弃本地资料。证书、描述文件、私钥及构建产物不应放进源码 ZIP。若提交成功但推送失败，可在处理认证或网络问题后再次选择同一 ZIP。
@@ -134,7 +134,7 @@ python Scripts/sync_git.py "SegmentPlayer-v2.3.6.zip" --repo "本地仓库目录
 
 工作流执行核心测试，从 VideoLAN 固定提交 `a213fd113c5c014556b40765966e77d439f0ddf9` 自行编译 MobileVLCKit 3.7.5，通过 CocoaPods 接入本地 XCFramework，使用 Swift Package Manager 获取 AMSMB2 4.0.3；Xcode 在 Archive 阶段嵌入并签名动态框架及应用，再通过 `xcodebuild -exportArchive` 导出签名 IPA。导出后检查 Bundle ID、版本、描述文件、签名证书、应用权限、ARM64 架构和运行时框架依赖，使用 `actions/upload-artifact@v7` 的 `archive: false` 直接上传单个 IPA。GitHub Actions 提供产物 SHA256 摘要，无需独立校验文件。证书和临时钥匙串在任务结束时清理，不提交到源码、不上传为独立产物。
 
-构建成功后，在 Actions 的 Artifacts 区域直接下载 `SegmentPlayer-2.3.6-signed.ipa`，无需解压，使用爱思助手导入 IPA 安装到描述文件授权的设备，无需再次签名。成功构建的 IPA 保留 14 天，失败时诊断日志仍以单独的 ZIP 产物保存。签名 IPA 内含描述文件（可能包含设备 UDID），仅向受信任的人开放构建产物的访问权限。
+构建成功后，在 Actions 的 Artifacts 区域直接下载 `SegmentPlayer-2.3.7-signed.ipa`，无需解压，使用爱思助手导入 IPA 安装到描述文件授权的设备，无需再次签名。成功构建的 IPA 保留 14 天，失败时诊断日志仍以单独的 ZIP 产物保存。签名 IPA 内含描述文件（可能包含设备 UDID），仅向受信任的人开放构建产物的访问权限。
 
 ### VLC 内核构建
 
@@ -142,7 +142,7 @@ python Scripts/sync_git.py "SegmentPlayer-v2.3.6.zip" --repo "本地仓库目录
 
 内核构建使用 Homebrew GNU Make 4.4+（`make/libexec/gnubin` 优先于系统 Make）及 Ninja 1.13+，启动时验证 FIFO jobserver，避免嵌套 Make/Meson/Ninja 的旧式管道冲突。GitHub Actions 自动安装所需工具。Apple 平台的 VLC 配置禁用旧 Dolt 编译加速器，直接使用 GNU Libtool 处理 C/C++ 和 Objective-C 模块；保持 VideoToolbox 硬件解码及并行编译。VLC 本体配置明确禁用 ncurses 终端界面，pkg-config 只搜索 iOS 目标 contrib 的库目录，避免误用构建主机的 Homebrew 库。
 
-Actions 分别缓存已验证的 VLC 静态库（`Scripts/vlc_core.py`）和最终 XCFramework（`Scripts/build_vlckit.py`），缓存按 Xcode/SDK、macOS 构建版本、主机架构及各自构建配方区分。静态库编译完成且检查通过后立即保存缓存，不必等框架打包成功。Python 逐一检查插件入口、链接路径及注册数组，并用明确的真实换行生成配置文件；框架通过 Xcode Archive 和 XCFramework 打包后再校验。首次编译及内核配置变化时需要重新编译；仅打包或业务代码修改时可复用相应缓存。失败任务分别保存 `vlc-native.log` 和 `vlckit-build.log`。源码 ZIP 不包含生成的二进制框架。
+Actions 分别缓存已编译并通过文件完整性检查的 VLC 静态库（`Scripts/vlc_core.py`）和最终验证过的 XCFramework（`Scripts/build_vlckit.py`），缓存按 Xcode/SDK、macOS 构建版本、主机架构及各自构建配方区分。编译前使用真实 Apple clang、ar、lipo、nm 生成并检查小型 iOS arm64 静态库，验证工具调用。内核编译完成后立即保存静态库及 SHA256 清单；随后再检查架构、解码符号、字幕选项及框架打包，检查失败不会丢失完整的编译缓存。仅打包或校验脚本变化不影响已编译内核的缓存身份。Python 逐一检查插件入口、链接路径及注册数组，并用明确的真实换行生成配置文件；框架通过 Xcode Archive 和 XCFramework 打包后再校验。首次编译及内核配置变化时需要重新编译；仅打包或业务代码修改时可复用相应缓存。失败任务分别保存 `vlc-native.log` 和 `vlckit-build.log`。源码 ZIP 不包含生成的二进制框架。
 
 macOS 本地开发：安装 Xcode 和 Homebrew 编译工具（`brew install make autoconf automake libtool pkgconf cmake meson ninja nasm gettext ragel`），执行 `python3 Scripts/build_vlckit.py`、`pod install`，再打开 `SegmentPlayer.xcworkspace` 使用 Debug 配置连接真机。证书或描述文件到期时更新原有 Secrets 并重新运行工作流。
 

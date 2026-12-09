@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the pinned arm64 iOS VLC core and cache its verified static libraries."""
+"""Compile the pinned arm64 iOS VLC core and checkpoint its static libraries."""
 from __future__ import annotations
 
 import hashlib
@@ -345,21 +345,15 @@ def native_libraries(prefix: Path) -> list[Path]:
 
 
 def native_hashes(prefix: Path) -> dict[str, str]:
-    return {file.relative_to(prefix).as_posix(): sha256(file) for file in native_libraries(prefix)}
-
-
-def verify_native(prefix: Path):
-    # Every link input must be a real static archive. Optional contrib
-    # libraries may be intentionally empty archives, so require arm64 on
-    # all core libraries, plugin archives and the actual FFmpeg decoder.
-    archives = native_libraries(prefix)
-    for archive in archives:
+    # The compilation checkpoint checks the archive format and all bytes, not
+    # external diagnostic commands. Tool/packaging failures must not discard
+    # compiled input that can be inspected again on the next CI run.
+    hashes = {}
+    for archive in native_libraries(prefix):
         with archive.open("rb") as file:
             require(file.read(8) == b"!<arch>\n", f"Invalid static archive: {archive}")
-        if archive.parent != prefix / CONTRIB_DIR or archive.name == "libavcodec.a":
-            run("xcrun", "lipo", "-verify_arch", "arm64", archive)
-    verify_codec_symbols(run("xcrun", "nm", "-U", prefix / CONTRIB_DIR / "libavcodec.a", capture=True))
-    verify_subtitle_position_binary(prefix / "lib/libvlccore.a")
+        hashes[archive.relative_to(prefix).as_posix()] = sha256(archive)
+    return hashes
 
 
 def validate_native(identity: dict) -> bool:
@@ -372,7 +366,7 @@ def validate_native(identity: dict) -> bool:
 
 
 def publish_native(prefix: Path, identity: dict):
-    verify_native(prefix)
+    hashes = native_hashes(prefix)
     # Retain only the archives used by the upstream device framework, not
     # object files, duplicate plugin subdirectories or build-host executables.
     # Resolve contrib aliases when copying so cached paths remain portable.
@@ -383,7 +377,7 @@ def publish_native(prefix: Path, identity: dict):
         target = destination / file.relative_to(prefix)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(file, target)
-    manifest = {"identity": identity, "archives": native_hashes(destination)}
+    manifest = {"identity": identity, "archives": hashes}
     (NATIVE_CACHE / NATIVE_MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
     require(validate_native(identity), "Published native VLC archive cache is invalid.")
 
@@ -391,7 +385,7 @@ def publish_native(prefix: Path, identity: dict):
 def prepare_native(identity: dict):
     require(sys.platform == "darwin", "MobileVLCKit must be built on macOS with Xcode.")
     if validate_native(identity):
-        print("Using verified VLC native archive cache.", flush=True)
+        print("Using intact VLC native archive checkpoint.", flush=True)
         return
     if os.environ.get("GITHUB_ACTIONS") == "true":
         run("brew", "install", "make", "autoconf", "automake", "libtool", "pkgconf", "cmake",
@@ -415,4 +409,4 @@ def prepare_native(identity: dict):
     publish_native(kit / INSTALL_REL, identity)
     # No packaging input depends on intermediate object files or the host tools.
     shutil.rmtree(work)
-    print("Verified native VLC archives ready for framework packaging.", flush=True)
+    print("VLC native compilation checkpoint ready for caching; architecture and codec validation follow.", flush=True)

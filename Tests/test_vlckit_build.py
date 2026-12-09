@@ -341,7 +341,7 @@ int main(void) {
             write_bundle(bundle, [DEVICE])
             with patch.object(vlc, "run", side_effect=[None, "ARM64 DYLIB"]) as run:
                 self.assertEqual(vlc.verify_framework(bundle), {"device": vlc.sha256(vlc.device_binary(bundle))})
-                self.assertEqual(run.call_args_list[0].args[:4], ("xcrun", "lipo", "-verify_arch", "arm64"))
+                self.assertEqual(run.call_args_list[0].args, ("xcrun", "lipo", vlc.device_binary(bundle), "-verify_arch", "arm64"))
             with patch.object(vlc, "run", side_effect=[None, "ARM64 EXECUTE"]):
                 with self.assertRaisesRegex(vlc.BuildError, "dynamic framework"):
                     vlc.verify_framework(bundle)
@@ -392,9 +392,8 @@ int main(void) {
             cache = root / "cache"
             self.native_fixture(prefix)
             identity = {"recipe": "native-a", "sdk": "test"}
-            with patch.object(core, "NATIVE_CACHE", cache), patch.object(core, "verify_native") as check:
+            with patch.object(core, "NATIVE_CACHE", cache), patch.object(core, "run", side_effect=AssertionError("checkpoint must not call external tools")):
                 core.publish_native(prefix, identity)
-                check.assert_called_once_with(prefix)
                 self.assertTrue(core.validate_native(identity))
                 self.assertFalse(core.validate_native({**identity, "recipe": "native-b"}))
                 # An optional archive's bytes are covered too.
@@ -403,6 +402,72 @@ int main(void) {
                 core.publish_native(prefix, identity)
                 (cache / "arm64" / core.PLUGIN_DIR / core.REQUIRED_PLUGINS[0]).unlink()
                 self.assertFalse(core.validate_native(identity))
+
+    def test_native_architecture_check_uses_apple_lipo_file_first(self):
+        with tempfile.TemporaryDirectory(prefix="segment path ") as temp:
+            prefix = Path(temp)
+            archives = self.native_fixture(prefix, contrib_count=2)
+            (prefix / "lib/libvlccore.a").write_bytes(b"!<arch>\n" + core.SUBTITLE_POSITION_OPTION.encode())
+            checked = []
+            def strict_apple_tools(*args, **kwargs):
+                if args[:2] == ("xcrun", "lipo"):
+                    # Model the documented Apple parser: every token after
+                    # -verify_arch is an architecture, never an input path.
+                    self.assertEqual(len(args), 5)
+                    self.assertTrue(isinstance(args[2], Path))
+                    self.assertTrue(args[2].is_file())
+                    self.assertEqual(args[3:], ("-verify_arch", "arm64"))
+                    checked.append(args[2])
+                elif args[:3] == ("xcrun", "nm", "-U"):
+                    self.assertEqual(args[3], prefix / core.CONTRIB_DIR / "libavcodec.a")
+                    return "\n".join(f"0000000000000000 D _{symbol}" for symbol in core.CODEC_SYMBOLS)
+                else:
+                    self.fail(f"Unexpected tool command {args}")
+            with patch.object(vlc, "run", side_effect=strict_apple_tools):
+                vlc.verify_native(prefix)
+            expected = [a for a in archives if a.parent != prefix / core.CONTRIB_DIR or a.name == "libavcodec.a"]
+            self.assertEqual(checked, expected)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Apple Xcode tools")
+    def test_real_apple_arm64_archive_tools(self):
+        # CI executes the production commands against a real Mach-O archive
+        # before compiling any upstream dependencies.
+        vlc.preflight_native_tools()
+
+    def test_native_tool_preflight_runs_before_compile(self):
+        events = []
+        with patch.object(core, "native_identity", return_value={}), \
+                patch.object(vlc, "build_identity", return_value={}), \
+                patch.object(vlc, "validate_cached", return_value=False), \
+                patch.object(vlc, "preflight_native_tools", side_effect=lambda: events.append("preflight")), \
+                patch.object(core, "prepare_native", side_effect=lambda identity: events.append("compile")):
+            vlc.prepare()
+        self.assertEqual(events, ["preflight", "compile"])
+
+    def test_native_checkpoint_survives_packaging_validation_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            prefix = root / "source"
+            cache = root / "cache"
+            self.native_fixture(prefix)
+            identity = {"recipe": "native-fixed"}
+            with patch.object(core, "NATIVE_CACHE", cache):
+                core.publish_native(prefix, identity)
+                with patch.object(core, "native_identity", return_value=identity), \
+                        patch.object(vlc, "build_identity", return_value={}), \
+                        patch.object(vlc, "validate_cached", return_value=False), \
+                        patch.object(vlc, "verify_native", side_effect=core.BuildError("diagnostic failed")), \
+                        patch.object(core, "clone_sources") as clone:
+                    with self.assertRaisesRegex(core.BuildError, "diagnostic failed"):
+                        vlc.package()
+                    clone.assert_not_called()
+                self.assertTrue(core.validate_native(identity))
+                # Invalid archive magic is not a valid checkpoint even before
+                # the independent architecture/codec checks are run.
+                (prefix / "lib/libvlc.a").write_bytes(b"not an archive")
+                with self.assertRaisesRegex(core.BuildError, "Invalid static archive"):
+                    core.publish_native(prefix, identity)
+                self.assertTrue(core.validate_native(identity))
 
     def test_plugin_entry_rejects_missing_and_ambiguous_symbols(self):
         archive = Path("libtest_plugin.a")
@@ -455,8 +520,8 @@ int main(void) {
             vlc.package()
             prepare.assert_not_called()
         workflow = (vlc.ROOT / ".github/workflows/build-ipa.yml").read_text()
-        self.assertLess(workflow.index("Save verified native VLC archive cache"),
-                        workflow.index("Generate plugin files and package MobileVLCKit"))
+        self.assertLess(workflow.index("Save compiled native VLC archive cache"),
+                        workflow.index("Validate native archives and package MobileVLCKit"))
         self.assertIn("hashFiles('Scripts/vlc_core.py')", workflow)
         self.assertIn("Scripts/build_vlckit.py prepare", workflow)
         self.assertIn("Scripts/build_vlckit.py package", workflow)
