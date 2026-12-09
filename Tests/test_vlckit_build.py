@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Scripts"))
 import build_vlckit as vlc
+import vlc_core as core
 
 RULES = """FFMPEGCONF = --enable-static \\
  --disable-decoder=mlp \\
@@ -55,7 +56,11 @@ def write_bundle(path, libraries, marker=True):
     for lib in libraries:
         folder = path / lib["LibraryIdentifier"] / lib["LibraryPath"]
         folder.mkdir(parents=True)
-        (folder / "MobileVLCKit").write_bytes(b"binary\0" + (vlc.DECODER_MARKER if marker else b"no decoder") + b"\0" + vlc.SUBTITLE_POSITION_OPTION.encode())
+        (folder / "Headers").mkdir()
+        (folder / "Modules").mkdir()
+        (folder / "Headers/MobileVLCKit.h").write_text("// public header\n")
+        (folder / "Modules/module.modulemap").write_text("// module map\n")
+        (folder / "MobileVLCKit").write_bytes(b"binary\0" + (core.DECODER_MARKER if marker else b"no decoder") + b"\0" + core.SUBTITLE_POSITION_OPTION.encode())
 
 
 DEVICE = {"SupportedPlatform": "ios", "SupportedArchitectures": ["arm64"],
@@ -72,7 +77,7 @@ class VLCKitBuildTests(unittest.TestCase):
                     "MAKEFLAGS": "--jobserver-fds=3,4 -j", "MFLAGS": "-j",
                     "GNUMAKEFLAGS": "--jobserver-style=pipe", "MAKELEVEL": "2",
                     "MAKEOVERRIDES": "test", "MAKE": "/usr/bin/make", "OTHER": "keep"}
-            env = vlc.parallel_build_environment(base, make_bin)
+            env = core.parallel_build_environment(base, make_bin)
             self.assertEqual(env["MAKEFLAGS"], "--jobserver-style=fifo")
             self.assertEqual(env["PATH"], str(make_bin) + os.pathsep + base["PATH"])
             self.assertEqual(env["VLC_PATH"], env["PATH"])
@@ -84,21 +89,21 @@ class VLCKitBuildTests(unittest.TestCase):
     def test_parallel_environment_rejects_missing_make(self):
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaisesRegex(vlc.BuildError, "GNU Make not found"):
-                vlc.parallel_build_environment({}, Path(temp))
+                core.parallel_build_environment({}, Path(temp))
 
     def test_minimum_make_and_ninja_versions(self):
-        vlc.require_tool_version("GNU Make 4.4.1\nBuilt for arm64", (4, 4), "GNU Make")
-        vlc.require_tool_version("1.13.2", (1, 13), "Ninja")
+        core.require_tool_version("GNU Make 4.4.1\nBuilt for arm64", (4, 4), "GNU Make")
+        core.require_tool_version("1.13.2", (1, 13), "Ninja")
         for text, minimum in (("GNU Make 3.81", (4, 4)), ("GNU Make 4.3", (4, 4)),
                               ("1.12.1", (1, 13)), ("", (4, 4))):
             with self.subTest(text=text), self.assertRaises(vlc.BuildError):
-                vlc.require_tool_version(text, minimum, "tool")
+                core.require_tool_version(text, minimum, "tool")
 
     def test_fifo_preflight_rejects_old_or_pipe_jobserver(self):
         for outputs in (["GNU Make 3.81"], ["GNU Make 4.4.1", "--jobserver-fds=3,4 -j"]):
-            with self.subTest(outputs=outputs), patch.object(vlc, "run", side_effect=outputs):
+            with self.subTest(outputs=outputs), patch.object(core, "run", side_effect=outputs):
                 with self.assertRaises(vlc.BuildError):
-                    vlc.verify_fifo_jobserver({})
+                    core.verify_fifo_jobserver({})
 
     def test_real_fifo_jobserver_when_modern_make_available(self):
         make = shutil.which("gmake") or shutil.which("make")
@@ -106,18 +111,18 @@ class VLCKitBuildTests(unittest.TestCase):
             self.skipTest("GNU Make not installed")
         version = subprocess.check_output([make, "--version"], text=True)
         try:
-            vlc.require_tool_version(version, (4, 4), "GNU Make")
+            core.require_tool_version(version, (4, 4), "GNU Make")
         except vlc.BuildError:
             self.skipTest("GNU Make 4.4+ not installed")
         with tempfile.TemporaryDirectory() as temp:
             make_bin = Path(temp)
             (make_bin / "make").symlink_to(Path(make).resolve())
-            env = vlc.parallel_build_environment(os.environ, make_bin)
-            vlc.verify_fifo_jobserver(env)
+            env = core.parallel_build_environment(os.environ, make_bin)
+            core.verify_fifo_jobserver(env)
 
     def test_reenable_exact_ffmpeg_flags(self):
-        result = vlc.patch_ffmpeg_rules(RULES)
-        for option in vlc.MLP_OPTIONS:
+        result = core.patch_ffmpeg_rules(RULES)
+        for option in core.MLP_OPTIONS:
             self.assertIn("--enable-" + option, result)
             self.assertNotIn("--disable-" + option, result)
         self.assertIn("--enable-decoder=truehd", result)
@@ -127,10 +132,10 @@ class VLCKitBuildTests(unittest.TestCase):
         for rules in (RULES.replace("--disable-parser=mlp", "--disable-parser=mlp2"),
                       RULES + "\n--disable-parser=mlp\n", RULES + "\n--disable-decoder=truehd\n"):
             with self.subTest(rules=rules), self.assertRaises(vlc.BuildError):
-                vlc.patch_ffmpeg_rules(rules)
+                core.patch_ffmpeg_rules(rules)
 
     def test_patch_upstream_deployment_and_arch_option(self):
-        result = vlc.patch_build_script(SCRIPT)
+        result = core.patch_build_script(SCRIPT)
         self.assertIn("SDK_MIN=17.0", result)
         self.assertIn("f)\n        BUILD_DEVICE=yes\n        BUILD_SIMULATOR=yes", result)
         self.assertIn("a)\n        BUILD_DEVICE=yes\n        BUILD_SIMULATOR=no", result)
@@ -140,10 +145,10 @@ class VLCKitBuildTests(unittest.TestCase):
         for text in (SCRIPT.replace("6de05adc", "00000000"), SCRIPT.replace("SDK_MIN=9.0", "SDK_MIN=18.0"),
                      SCRIPT.replace("    a)", "    z)")):
             with self.subTest(text=text), self.assertRaises(vlc.BuildError):
-                vlc.patch_build_script(text)
+                core.patch_build_script(text)
 
     def test_target_configure_disables_ncurses_not_just_contrib(self):
-        result = vlc.patch_build_script(SCRIPT)
+        result = core.patch_build_script(SCRIPT)
         before, target = result.split("configure_target() {", 1)
         self.assertEqual(before.count("--disable-ncurses"), 1)
         self.assertEqual(target.count("--disable-ncurses"), 1)
@@ -157,7 +162,7 @@ class VLCKitBuildTests(unittest.TestCase):
                      SCRIPT.replace("--disable-qt --disable-skins2", "--disable-qt"),
                      SCRIPT.replace("--with-contrib=", "--without-contrib=")):
             with self.subTest(text=text), self.assertRaises(vlc.BuildError):
-                vlc.patch_build_script(text)
+                core.patch_build_script(text)
 
     @unittest.skipUnless(shutil.which("pkg-config") and shutil.which("bash"),
                          "pkg-config and bash required for target isolation test")
@@ -191,7 +196,7 @@ exit 10
                    "ARCH": "aarch64", "PREFIX": str(root / "install"),
                    "PKG_CONFIG_PATH": str(host), "PKG_CONFIG_LIBDIR": str(host)}
             subprocess.run(["pkg-config", "--exists", "segment-host-only"], env=env, check=True)
-            script = vlc.patch_build_script(SCRIPT) + "\nconfigure_target\n"
+            script = core.patch_build_script(SCRIPT) + "\nconfigure_target\n"
             subprocess.run(["bash", "-c", script], env=env, check=True)
 
     def test_apple_uses_libtool_without_changing_other_hosts(self):
@@ -207,7 +212,7 @@ AS_IF([test x$dolt_supported = xno], [
     AC_MSG_RESULT([yes, replacing libtool])
 ])
 """
-        result = vlc.patch_dolt_for_apple(original)
+        result = core.patch_dolt_for_apple(original)
         self.assertEqual(result, original.replace(
             "[*-apple-darwin*],         [pic_options='-fno-common']",
             "[*-apple-darwin*],         [dolt_supported=no]"))
@@ -221,19 +226,19 @@ AS_IF([test x$dolt_supported = xno], [
         for text in (selection, old, old + "\n" + old + "\n" + selection,
                      old + "\n" + selection.replace("falling back to libtool", "changed")):
             with self.subTest(text=text), self.assertRaises(vlc.BuildError):
-                vlc.patch_dolt_for_apple(text)
+                core.patch_dolt_for_apple(text)
 
     def test_compiled_decoder_and_parser_symbols(self):
         output = "\n".join("00000000 D _" + name for name in vlc.CODEC_SYMBOLS)
-        vlc.verify_codec_symbols(output)
+        core.verify_codec_symbols(output)
         for name in vlc.CODEC_SYMBOLS:
             with self.subTest(name=name), self.assertRaisesRegex(vlc.BuildError, name):
-                vlc.verify_codec_symbols(output.replace("D _" + name, "U _" + name))
+                core.verify_codec_symbols(output.replace("D _" + name, "U _" + name))
 
     def test_binary_decoder_marker(self):
         with tempfile.TemporaryDirectory() as temp:
             binary = Path(temp) / "MobileVLCKit"
-            binary.write_bytes(b"\0" + vlc.DECODER_MARKER + b"\0")
+            binary.write_bytes(b"\0" + core.DECODER_MARKER + b"\0")
             vlc.verify_decoder_binary(binary)
             binary.write_bytes(b"TrueHD Audio")  # codec name alone is not evidence of decoder code
             with self.assertRaisesRegex(vlc.BuildError, "implementation absent"):
@@ -254,22 +259,22 @@ AS_IF([test x$dolt_supported = xno], [
             '        spu->p->input = input;',
             '        spu->p->input = NULL;',
         ])
-        patched_module, patched_renderer = vlc.patch_subtitle_position(module, renderer)
+        patched_module, patched_renderer = core.patch_subtitle_position(module, renderer)
         self.assertIn('"segment-subtitle-position", -1, -1, 94', patched_module)
         self.assertIn('var_InheritInteger(input, "segment-subtitle-position")', patched_renderer)
         self.assertIn('if (subpic->b_subtitle && !sys->force_crop)', patched_renderer)
         self.assertIn('SegmentPlaceSubtitleGroup(*segment_group', patched_renderer)
         self.assertIn('spu->p->segment_subtitle_position = -1;', patched_renderer)
         with self.assertRaises(vlc.BuildError):
-            vlc.patch_subtitle_position(module, renderer.replace('spu->p->input = input;', ''))
+            core.patch_subtitle_position(module, renderer.replace('spu->p->input = input;', ''))
 
     def test_subtitle_position_binary_marker(self):
         with tempfile.TemporaryDirectory() as temp:
             binary = Path(temp) / "MobileVLCKit"
-            binary.write_bytes(vlc.DECODER_MARKER)
+            binary.write_bytes(core.DECODER_MARKER)
             with self.assertRaisesRegex(vlc.BuildError, "subtitle position option absent"):
                 vlc.verify_subtitle_position_binary(binary)
-            binary.write_bytes(vlc.DECODER_MARKER + b"\0" + vlc.SUBTITLE_POSITION_OPTION.encode())
+            binary.write_bytes(core.DECODER_MARKER + b"\0" + core.SUBTITLE_POSITION_OPTION.encode())
             vlc.verify_subtitle_position_binary(binary)
 
     @unittest.skipUnless(shutil.which("cc"), "C compiler is required for native layout tests")
@@ -286,7 +291,7 @@ typedef struct subpicture_region_t {
     int i_x, i_y;
     struct subpicture_region_t *p_next;
 } subpicture_region_t;
-""" + vlc.SUBTITLE_GROUP_HELPER + r"""
+""" + core.SUBTITLE_GROUP_HELPER + r"""
 int main(void) {
     subpicture_region_t b = {{100, 20}, 80, 770, NULL};
     subpicture_region_t a = {{100, 30}, 10, 720, &b};
@@ -356,16 +361,116 @@ int main(void) {
             with patch.object(vlc, "verify_framework", side_effect=vlc.BuildError("invalid")):
                 self.assertFalse(vlc.validate_cached(identity))
 
+    def test_native_phase_excludes_upstream_packaging_tail(self):
+        boundary = '\nDEVICEARCHS=""\nSIMULATORARCHS=""\n'
+        original = '#!/bin/bash\nprintf "%s\\n" "native compile"\n' + boundary + 'exit 91\n'
+        patched = core.compile_only_script(original)
+        self.assertNotIn("exit 91", patched)
+        with self.assertRaises(core.BuildError):
+            core.compile_only_script(original.replace("SIMULATORARCHS", "OTHER"))
+        if shutil.which("bash"):
+            output = subprocess.check_output(["bash", "-c", patched], text=True)
+            self.assertEqual(output.splitlines(), ["native compile", "VLC native compilation complete."])
+
+    @staticmethod
+    def native_fixture(prefix, plugin_count=5, contrib_count=1):
+        names = list(core.CORE_ARCHIVES) + [str(core.CONTRIB_DIR / "libavcodec.a")]
+        names += [str(core.CONTRIB_DIR / f"libcontrib{i}.a") for i in range(contrib_count - 1)]
+        names += [str(core.PLUGIN_DIR / name) for name in core.REQUIRED_PLUGINS]
+        names += [str(core.PLUGIN_DIR / f"libfixture{i}_plugin.a")
+                  for i in range(plugin_count - len(core.REQUIRED_PLUGINS))]
+        for name in names:
+            p = prefix / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"!<arch>\nfixture-" + name.encode())
+        return core.native_libraries(prefix)
+
+    def test_native_cache_reuse_and_archive_integrity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            prefix = root / "source"
+            cache = root / "cache"
+            self.native_fixture(prefix)
+            identity = {"recipe": "native-a", "sdk": "test"}
+            with patch.object(core, "NATIVE_CACHE", cache), patch.object(core, "verify_native") as check:
+                core.publish_native(prefix, identity)
+                check.assert_called_once_with(prefix)
+                self.assertTrue(core.validate_native(identity))
+                self.assertFalse(core.validate_native({**identity, "recipe": "native-b"}))
+                # An optional archive's bytes are covered too.
+                (cache / "arm64" / core.CONTRIB_DIR / "libavcodec.a").write_bytes(b"changed")
+                self.assertFalse(core.validate_native(identity))
+                core.publish_native(prefix, identity)
+                (cache / "arm64" / core.PLUGIN_DIR / core.REQUIRED_PLUGINS[0]).unlink()
+                self.assertFalse(core.validate_native(identity))
+
+    def test_plugin_entry_rejects_missing_and_ambiguous_symbols(self):
+        archive = Path("libtest_plugin.a")
+        self.assertEqual(vlc.plugin_entry("archive(member.o):\n_other\n_vlc_entry__codec_test\n", archive),
+                         "vlc_entry__codec_test")
+        for output in ("_other", "_vlc_entry__a\n_vlc_entry__b", "_vlc_entry__bad-name"):
+            with self.subTest(output=output), self.assertRaises(core.BuildError):
+                vlc.plugin_entry(output, archive)
+
+    def test_generate_large_plugin_registration_and_link_list(self):
+        # Latest native build had 241 plugin libraries and 309 total link inputs.
+        # Use an equivalent-size synthetic fixture, not proprietary binaries.
+        with tempfile.TemporaryDirectory(prefix="segment path ") as temp:
+            kit = Path(temp)
+            archives = self.native_fixture(kit / core.INSTALL_REL, plugin_count=241, contrib_count=65)
+            self.assertEqual(len(archives), 309)
+            def fake_nm(*args, **kwargs):
+                self.assertEqual(args[:4], ("xcrun", "nm", "-gUj", "-arch"))
+                return "archive(member.o):\n_vlc_entry__" + args[-1].stem + "\n"
+            with patch.object(vlc, "run", side_effect=fake_nm) as nm:
+                self.assertEqual(vlc.generate_plugin_files(kit), archives)
+                self.assertEqual(nm.call_count, 241)
+            folder = kit / "Resources/MobileVLCKit"
+            header = folder / "vlc-plugins-iPhone.h"
+            config = folder / "vlc-plugins-iPhone.xcconfig"
+            self.assertNotIn(r"\n", header.read_text())
+            self.assertNotIn(r"\n", config.read_text())
+            self.assertEqual(len(config.read_text().splitlines()), 3)
+            if shutil.which("cc"):
+                subprocess.run(["cc", "-x", "c", "-include", "stddef.h", "-fsyntax-only", str(header)], check=True)
+            # Verify an Xcode settings result, including a path with spaces.
+            import shlex
+            flags = " ".join(shlex.quote(str(archive)) for archive in archives)
+            settings = [{"target": "StaticLibVLC", "buildSettings": {"OTHER_LIBTOOLFLAGS": flags}}]
+            vlc.verify_xcode_link_settings(json.dumps(settings), kit, archives)
+            settings[0]["buildSettings"]["OTHER_LIBTOOLFLAGS"] += " nVLC_PLUGINS_SIMULATOR_LDFLAGS="
+            with self.assertRaises(core.BuildError):
+                vlc.verify_xcode_link_settings(json.dumps(settings), kit, archives)
+            # Reproduce the original literal-newline corruption at the file boundary.
+            entries = ["vlc_entry__" + a.stem for a in archives if a.parent.name == "plugins"]
+            config.write_text(config.read_text().replace("\nVLC_PLUGINS_SIMULATOR", r"\nVLC_PLUGINS_SIMULATOR"))
+            with self.assertRaisesRegex(core.BuildError, "Literal newline"):
+                vlc.verify_plugin_files(kit, archives, entries)
+
+    def test_package_has_independent_native_cache_and_xcode_preflight(self):
+        with patch.object(core, "native_identity", return_value={"recipe": "native-fixed"}), \
+                patch.object(vlc, "validate_cached", return_value=True), \
+                patch.object(core, "prepare_native") as prepare:
+            vlc.prepare()
+            vlc.package()
+            prepare.assert_not_called()
+        workflow = (vlc.ROOT / ".github/workflows/build-ipa.yml").read_text()
+        self.assertLess(workflow.index("Save verified native VLC archive cache"),
+                        workflow.index("Generate plugin files and package MobileVLCKit"))
+        self.assertIn("hashFiles('Scripts/vlc_core.py')", workflow)
+        self.assertIn("Scripts/build_vlckit.py prepare", workflow)
+        self.assertIn("Scripts/build_vlckit.py package", workflow)
+
     def test_build_config_uses_local_pod_and_verification(self):
         root = vlc.ROOT
         pod = (root / "Podfile").read_text()
         self.assertIn(":path => 'Vendor/MobileVLCKit'", pod)
         self.assertNotIn("pod 'MobileVLCKit', '3.7.5'", pod)
         spec = (root / "Vendor/MobileVLCKit/MobileVLCKit.podspec").read_text()
-        self.assertIn(vlc.VLCKIT_COMMIT, spec)
+        self.assertIn(core.VLCKIT_COMMIT, spec)
         self.assertIn(vlc.FRAMEWORK, spec)
         workflow = (root / ".github/workflows/build-ipa.yml").read_text()
-        self.assertLess(workflow.index("Scripts/build_vlckit.py 2>&1"), workflow.index("pod install |"))
+        self.assertLess(workflow.index("Scripts/build_vlckit.py package 2>&1"), workflow.index("pod install |"))
         self.assertIn("actions/cache/restore@v4", workflow)
         self.assertIn("actions/cache/save@v4", workflow)
         self.assertIn('verify_decoder_binary(frameworks / "MobileVLCKit.framework/MobileVLCKit")',

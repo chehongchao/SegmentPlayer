@@ -22,7 +22,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 240
     env:
-      VERSION: '2.3.5'
+      VERSION: '2.3.6'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,11 +54,28 @@ jobs:
             Vendor/MobileVLCKit/MobileVLCKit.xcframework
             Vendor/MobileVLCKit/COPYING
             Vendor/MobileVLCKit/build-manifest.json
-          key: vlckit-${{ runner.os }}-${{ runner.arch }}-${{ steps.vlc-toolchain.outputs.fingerprint }}-${{ hashFiles('Scripts/build_vlckit.py', 'Vendor/MobileVLCKit/MobileVLCKit.podspec') }}
-      - name: Build or validate TrueHD-enabled MobileVLCKit
+          key: vlckit-${{ runner.os }}-${{ runner.arch }}-${{ steps.vlc-toolchain.outputs.fingerprint }}-${{ hashFiles('Scripts/vlc_core.py', 'Scripts/build_vlckit.py', 'Vendor/MobileVLCKit/MobileVLCKit.podspec') }}
+      - name: Restore native VLC archive cache
+        id: native-cache
+        if: steps.vlc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: build/vlckit-core
+          key: vlc-core-${{ runner.os }}-${{ runner.arch }}-${{ steps.vlc-toolchain.outputs.fingerprint }}-${{ hashFiles('Scripts/vlc_core.py') }}
+      - name: Compile or validate VLC native archives
         run: |
           set -euo pipefail
-          python3 -B Scripts/build_vlckit.py 2>&1 | tee "$RUNNER_TEMP/vlckit-build.log"
+          python3 -B Scripts/build_vlckit.py prepare 2>&1 | tee "$RUNNER_TEMP/vlc-native.log"
+      - name: Save verified native VLC archive cache
+        if: steps.native-cache.outputs.cache-hit != 'true' && hashFiles('build/vlckit-core/manifest.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: build/vlckit-core
+          key: vlc-core-${{ runner.os }}-${{ runner.arch }}-${{ steps.vlc-toolchain.outputs.fingerprint }}-${{ hashFiles('Scripts/vlc_core.py') }}
+      - name: Generate plugin files and package MobileVLCKit
+        run: |
+          set -euo pipefail
+          python3 -B Scripts/build_vlckit.py package 2>&1 | tee "$RUNNER_TEMP/vlckit-build.log"
       - name: Save verified VLC framework cache
         if: steps.vlc-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -100,6 +117,7 @@ jobs:
           name: SegmentPlayer-build-logs
           archive: true
           path: |
+            ${{ runner.temp }}/vlc-native.log
             ${{ runner.temp }}/vlckit-build.log
             ${{ runner.temp }}/pod-install.log
             ${{ runner.temp }}/packages.log
