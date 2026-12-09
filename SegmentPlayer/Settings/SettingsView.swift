@@ -72,6 +72,9 @@ struct SettingsView: View {
                     Stepper("新字幕默认字号：\(Int(store.config.settings.subtitleSize)) pt", value: Binding(get: { store.config.settings.subtitleSize }, set: { value in
                         store.update { $0.settings.subtitleSize = value }
                     }), in: 12...48, step: 1)
+                    GlobalSubtitlePositionEditor(value: store.config.settings.subtitlePosition) { value in
+                        store.update { $0.applySubtitlePosition(value) }
+                    }
                 }
                 Section("资料库") {
                     LabeledContent("服务器", value: String(store.config.servers.count))
@@ -95,12 +98,53 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于") {
-                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0")
+                    LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.2")
                     LabeledContent("视频内核", value: "VLC")
                 }
             }
             .navigationTitle("设置")
             .alert(cacheMessage, isPresented: $cacheCleared) { Button("好", role: .cancel) {} }
         }
+    }
+}
+
+/// One global edit commits once when the slider is released, and can explicitly
+/// reset existing per-track positions even when the numeric value is unchanged.
+private struct GlobalSubtitlePositionEditor: View {
+    let value: Double
+    let apply: (Double) -> Void
+    @State private var position = SubtitlePlacement.defaultPosition
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LabeledContent("全局字幕垂直位置", value: "\(SubtitlePlacement.percent(position))%")
+            Slider(value: $position, in: SubtitlePlacement.range, step: 0.01) { editing in
+                if !editing { apply(position) }
+            }
+            HStack {
+                Text("靠上").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text("靠下").font(.caption).foregroundStyle(.secondary)
+            }
+            GeometryReader { geo in
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10).fill(.black)
+                    Text("字幕预览 · Subtitle")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .position(x: geo.size.width / 2,
+                                  y: min(geo.size.height - 12, max(12, geo.size.height * CGFloat(position))))
+                }
+            }.frame(height: 110)
+            Button("统一应用到全部字幕") { apply(position) }
+            Button("恢复默认 86%") {
+                position = SubtitlePlacement.defaultPosition
+                apply(position)
+            }
+            Text("调整全局位置会清除已有字幕的单独位置微调，保留其他样式。内嵌字幕在下次打开视频时生效；复杂特效字幕可能保留原排版。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear { position = value }
+        .onChange(of: value) { _, newValue in position = newValue }
     }
 }

@@ -156,7 +156,7 @@ private struct SubtitleStyleView: View {
     let subtitles: SubtitleSession
     let trackID: UUID
     @State private var fontSize: Double = 22
-    @State private var verticalPosition: Double = 0.78
+    @State private var verticalPosition: Double = SubtitlePlacement.defaultPosition
     private var track: SubtitleTrack? { subtitles.tracks.first { $0.id == trackID } }
     var body: some View {
         Form {
@@ -165,13 +165,17 @@ private struct SubtitleStyleView: View {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10).fill(.black)
                         GeometryReader { geo in
+                            let halfHeight = min(geo.size.height / 2, CGFloat(fontSize) * 0.7 + 4)
                             Text("字幕预览 · Subtitle")
                                 .font(.system(size: CGFloat(fontSize), weight: .semibold))
                                 .foregroundStyle(track.style.color.swiftUIColor)
                                 .multilineTextAlignment(.center)
                                 .padding(4)
                                 .background(track.style.background ? Color.gray.opacity(0.35) : .clear)
-                                .position(x: geo.size.width / 2, y: geo.size.height * CGFloat(min(0.88, max(0.12, verticalPosition))))
+                                .position(x: geo.size.width / 2,
+                                          y: min(geo.size.height - halfHeight,
+                                                 max(halfHeight,
+                                                     geo.size.height * CGFloat(SubtitlePlacement.normalized(verticalPosition)))))
                         }.padding(.horizontal, 5)
                     }.frame(height: 160)
                 }
@@ -186,10 +190,16 @@ private struct SubtitleStyleView: View {
                         })
                     }
                     VStack(alignment: .leading) {
-                        LabeledContent("垂直位置", value: "\(Int(verticalPosition * 100))%")
-                        Slider(value: $verticalPosition, in: 0.06...0.94, step: 0.01, onEditingChanged: { editing in
+                        LabeledContent("垂直位置", value: "\(SubtitlePlacement.percent(verticalPosition))%")
+                        Slider(value: $verticalPosition, in: SubtitlePlacement.range, step: 0.01, onEditingChanged: { editing in
                             if !editing { subtitles.update(trackID) { $0.style.verticalPosition = verticalPosition } }
                         })
+                        if track.style.verticalPosition != nil {
+                            Button("使用全局位置") {
+                                subtitles.update(trackID) { $0.style.verticalPosition = nil }
+                                if let track = self.track { verticalPosition = subtitles.position(for: track) }
+                            }
+                        }
                     }
                     Toggle("字幕背景", isOn: Binding(get: { track.style.background }, set: { value in subtitles.update(trackID) { $0.style.background = value } }))
                 }
@@ -203,7 +213,7 @@ private struct SubtitleStyleView: View {
         }
         .navigationTitle(track?.name ?? "字幕样式")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if let track { fontSize = track.style.size; verticalPosition = track.style.verticalPosition } }
+        .onAppear { if let track { fontSize = track.style.size; verticalPosition = subtitles.position(for: track) } }
     }
 }
 

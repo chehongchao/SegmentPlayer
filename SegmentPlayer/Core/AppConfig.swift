@@ -31,6 +31,8 @@ struct Preferences: Codable, Equatable {
     var playbackSpeed: Double = 1
     var autoHideControls = true
     var subtitleSize: Double = 22
+    var subtitleVerticalPosition: Double?
+    var subtitlePosition: Double { SubtitlePlacement.normalized(subtitleVerticalPosition ?? SubtitlePlacement.defaultPosition) }
     var aspect: VideoAspect = .fit
     var sort: BrowserSort = .name
     var filter: BrowserFilter = .all
@@ -128,6 +130,14 @@ struct AppConfig: Codable, Equatable {
     mutating func updateVideo(_ id: UUID, _ change: (inout VideoRecord) -> Void) {
         guard let i = videos.firstIndex(where: { $0.id == id }) else { return }
         change(&videos[i])
+    }
+    /// Applying the global value clears only per-track vertical adjustments.
+    /// Colors, fonts, delays and all subtitle content remain intact.
+    mutating func applySubtitlePosition(_ value: Double) {
+        settings.subtitleVerticalPosition = SubtitlePlacement.normalized(value)
+        for i in videos.indices {
+            for j in videos[i].subtitles.indices { videos[i].subtitles[j].style.verticalPosition = nil }
+        }
     }
     /// Export portable business data, never device-specific security-scoped bookmarks.
     func portableCopy() -> Self {

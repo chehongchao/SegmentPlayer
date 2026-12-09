@@ -4,5 +4,6 @@ project 'SegmentPlayer.xcodeproj'
 
 target 'SegmentPlayer' do
   use_frameworks! :linkage => :static
-  pod 'MobileVLCKit', '3.7.5'
+  # Built and validated by Scripts/build_vlckit.py. Do not download the stock pod.
+  pod 'MobileVLCKit', :path => 'Vendor/MobileVLCKit'
 end

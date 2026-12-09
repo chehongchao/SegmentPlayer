@@ -38,11 +38,17 @@ struct PlayerView: View {
                     .overlay(alignment: .bottom) {
                         if controlsVisible { bottomBar(landscape: landscape) }
                     }
-                    .overlay {
-                        if let feedback {
+                    .overlay(alignment: .top) {
+                        if let feedback, feedback.level != nil {
                             PlayerGestureHUD(feedback: feedback)
-                                .position(x: feedbackX(feedback, width: geo.size.width),
-                                          y: feedback.placement == .center ? max(62, geo.size.height / 2 - 105) : geo.size.height / 2)
+                                .padding(.top, controlsVisible ? 52 : 12)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay {
+                        if let feedback, feedback.level == nil {
+                            PlayerGestureHUD(feedback: feedback)
+                                .position(x: geo.size.width / 2, y: max(62, geo.size.height / 2 - 105))
                                 .allowsHitTesting(false)
                         }
                     }
@@ -52,6 +58,7 @@ struct PlayerView: View {
         .preferredColorScheme(.dark)
         .foregroundStyle(.white)
         .statusBarHidden(!controlsVisible || usesCompactStatus)
+        .persistentSystemOverlays(controlsVisible || panelPresented || closing ? .visible : .hidden)
         .background {
             MediaAppearanceObserver { scene in
                 guard mediaScene == nil, !closing else { return }
@@ -167,14 +174,6 @@ struct PlayerView: View {
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
             .clipped()
-        }
-    }
-
-    private func feedbackX(_ feedback: GestureFeedback, width: CGFloat) -> CGFloat {
-        switch feedback.placement {
-        case .center: return width / 2
-        case .brightness: return min(38, width / 2)
-        case .volume: return max(width - 38, width / 2)
         }
     }
 

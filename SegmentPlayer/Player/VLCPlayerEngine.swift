@@ -12,6 +12,7 @@ struct PlaybackRequest {
     var speed: Double = 1
     var aspect: VideoAspect = .fit
     var cacheSeconds = 5
+    var subtitlePosition = SubtitlePlacement.defaultPosition
 
     func makeMedia() -> VLCMedia {
         let media = VLCMedia(url: url)
@@ -22,6 +23,7 @@ struct PlaybackRequest {
             media.addOption(":network-caching=\(min(30, max(1, cacheSeconds)) * 1000)")
         }
         media.addOption(":sub-track=-1")
+        media.addOption(":segment-subtitle-position=\(SubtitlePlacement.percent(subtitlePosition))")
         return media
     }
 }

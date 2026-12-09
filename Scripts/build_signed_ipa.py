@@ -16,6 +16,8 @@ import sys
 import tempfile
 import uuid
 
+from build_vlckit import BuildError as VLCBuildError, verify_decoder_binary, verify_subtitle_position_binary
+
 DEFAULT_BUNDLE_ID = "org.segmentplayer.ios"
 ROOT = Path(__file__).resolve().parents[1]
 CLOUD_SERVICES = "com.apple.developer.icloud-services"
@@ -210,6 +212,11 @@ def verify_app(app, config, identity, version, work):
             # Swift runtime libraries can be supplied by iOS itself.
             require(dep.startswith("libswift") or (frameworks / dep).is_file(),
                     f"Missing runtime dependency: {dep}")
+    try:
+        verify_decoder_binary(frameworks / "MobileVLCKit.framework/MobileVLCKit")
+        verify_subtitle_position_binary(frameworks / "MobileVLCKit.framework/MobileVLCKit")
+    except VLCBuildError as exc:
+        raise SigningError(str(exc)) from exc
     run("Verify app and nested signatures", "codesign", "--verify", "--deep", "--strict", app)
     for framework in frameworks.glob("*.framework"):
         run("Verify framework signature", "codesign", "--verify", "--strict", framework)

@@ -50,7 +50,7 @@ VLCMediaPlayer *SPCreatePlaybackPlayer(void) {
     VLCMediaPlayer *player = [[VLCMediaPlayer alloc] initWithOptions:@[@"--no-spdif", @"--stereo-mode=1"]];
     SPAudioLogger *logger = [SPAudioLogger new];
     player.libraryInstance.loggers = @[logger];
-    [logger append:[NSString stringWithFormat:@"VLC %@ (%@); PCM stereo, passthrough disabled", player.libraryInstance.version, player.libraryInstance.changeset]];
+    [logger append:[NSString stringWithFormat:@"VLC %@ (%@); SegmentPlayer custom TrueHD/MLP build; PCM stereo, passthrough disabled", player.libraryInstance.version, player.libraryInstance.changeset]];
     return player;
 }
 

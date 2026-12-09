@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Offline regression tests for the pinned VLC build recipe and artifact gate."""
+import json
+import plistlib
+import shutil
+import subprocess
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Scripts"))
+import build_vlckit as vlc
+
+RULES = """FFMPEGCONF = --enable-static \\
+ --disable-decoder=mlp \\
+ --disable-demuxer=mlp \\
+ --disable-parser=mlp \\
+ --disable-debug
+"""
+SCRIPT = '''SDK_MIN=9.0
+TESTEDHASH="6de05adc"
+case $OPTION in
+    f)
+        BUILD_DEVICE=yes
+        BUILD_SIMULATOR=yes
+        ;;
+    a)
+        BUILD_DEVICE=yes
+        BUILD_SIMULATOR=yes
+        BUILD_DYNAMIC_FRAMEWORK=yes
+        FARCH=$OPTARG
+        ;;
+esac
+'''
+
+
+def write_bundle(path, libraries, marker=True):
+    path.mkdir(parents=True)
+    (path / "Info.plist").write_bytes(plistlib.dumps({"AvailableLibraries": libraries}))
+    for lib in libraries:
+        folder = path / lib["LibraryIdentifier"] / lib["LibraryPath"]
+        folder.mkdir(parents=True)
+        (folder / "MobileVLCKit").write_bytes(b"binary\0" + (vlc.DECODER_MARKER if marker else b"no decoder") + b"\0" + vlc.SUBTITLE_POSITION_OPTION.encode())
+
+
+DEVICE = {"SupportedPlatform": "ios", "SupportedArchitectures": ["arm64"],
+          "LibraryIdentifier": "ios-arm64", "LibraryPath": "MobileVLCKit.framework"}
+SIM = {**DEVICE, "LibraryIdentifier": "ios-arm64-simulator", "SupportedPlatformVariant": "simulator"}
+
+
+class VLCKitBuildTests(unittest.TestCase):
+    def test_reenable_exact_ffmpeg_flags(self):
+        result = vlc.patch_ffmpeg_rules(RULES)
+        for option in vlc.MLP_OPTIONS:
+            self.assertIn("--enable-" + option, result)
+            self.assertNotIn("--disable-" + option, result)
+        self.assertIn("--enable-decoder=truehd", result)
+        self.assertIn("--disable-debug", result)
+
+    def test_reject_missing_changed_or_duplicate_exclusions(self):
+        for rules in (RULES.replace("--disable-parser=mlp", "--disable-parser=mlp2"),
+                      RULES + "\n--disable-parser=mlp\n", RULES + "\n--disable-decoder=truehd\n"):
+            with self.subTest(rules=rules), self.assertRaises(vlc.BuildError):
+                vlc.patch_ffmpeg_rules(rules)
+
+    def test_patch_upstream_deployment_and_arch_option(self):
+        result = vlc.patch_build_script(SCRIPT)
+        self.assertIn("SDK_MIN=17.0", result)
+        self.assertIn("f)\n        BUILD_DEVICE=yes\n        BUILD_SIMULATOR=yes", result)
+        self.assertIn("a)\n        BUILD_DEVICE=yes\n        BUILD_SIMULATOR=no", result)
+        self.assertIn('TESTEDHASH="6de05adc"', result)
+
+    def test_reject_changed_upstream_script(self):
+        for text in (SCRIPT.replace("6de05adc", "00000000"), SCRIPT.replace("SDK_MIN=9.0", "SDK_MIN=18.0"),
+                     SCRIPT.replace("    a)", "    z)")):
+            with self.subTest(text=text), self.assertRaises(vlc.BuildError):
+                vlc.patch_build_script(text)
+
+    def test_compiled_decoder_and_parser_symbols(self):
+        output = "\n".join("00000000 D _" + name for name in vlc.CODEC_SYMBOLS)
+        vlc.verify_codec_symbols(output)
+        for name in vlc.CODEC_SYMBOLS:
+            with self.subTest(name=name), self.assertRaisesRegex(vlc.BuildError, name):
+                vlc.verify_codec_symbols(output.replace("D _" + name, "U _" + name))
+
+    def test_binary_decoder_marker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "MobileVLCKit"
+            binary.write_bytes(b"\0" + vlc.DECODER_MARKER + b"\0")
+            vlc.verify_decoder_binary(binary)
+            binary.write_bytes(b"TrueHD Audio")  # codec name alone is not evidence of decoder code
+            with self.assertRaisesRegex(vlc.BuildError, "implementation absent"):
+                vlc.verify_decoder_binary(binary)
+            binary.unlink()
+            with self.assertRaisesRegex(vlc.BuildError, "Missing framework binary"):
+                vlc.verify_decoder_binary(binary)
+
+    def test_subtitle_position_patch(self):
+        module = '    add_integer_with_range( "sub-text-scale", 100, 10, 500,'
+        renderer = '\n'.join([
+            '    int     margin;                    /**< force position of a subpicture */',
+            'static subpicture_t *SpuRenderSubpictures(spu_t *spu,',
+            '        for (region = subpic->p_region; region != NULL; region = region->p_next) {',
+            '        if (subpic->b_subtitle && subpic->p_region)',
+            '            subpic->b_absolute = true;',
+            '    sys->margin = var_InheritInteger(spu, "sub-margin");',
+            '        spu->p->input = input;',
+            '        spu->p->input = NULL;',
+        ])
+        patched_module, patched_renderer = vlc.patch_subtitle_position(module, renderer)
+        self.assertIn('"segment-subtitle-position", -1, -1, 94', patched_module)
+        self.assertIn('var_InheritInteger(input, "segment-subtitle-position")', patched_renderer)
+        self.assertIn('if (subpic->b_subtitle && !sys->force_crop)', patched_renderer)
+        self.assertIn('SegmentPlaceSubtitleGroup(*segment_group', patched_renderer)
+        self.assertIn('spu->p->segment_subtitle_position = -1;', patched_renderer)
+        with self.assertRaises(vlc.BuildError):
+            vlc.patch_subtitle_position(module, renderer.replace('spu->p->input = input;', ''))
+
+    def test_subtitle_position_binary_marker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "MobileVLCKit"
+            binary.write_bytes(vlc.DECODER_MARKER)
+            with self.assertRaisesRegex(vlc.BuildError, "subtitle position option absent"):
+                vlc.verify_subtitle_position_binary(binary)
+            binary.write_bytes(vlc.DECODER_MARKER + b"\0" + vlc.SUBTITLE_POSITION_OPTION.encode())
+            vlc.verify_subtitle_position_binary(binary)
+
+    @unittest.skipUnless(shutil.which("cc"), "C compiler is required for native layout tests")
+    def test_native_subtitle_group_layout(self):
+        # Compile the exact helper inserted into the pinned VLC renderer, with
+        # a minimal stand-in for the upstream region struct.
+        source = r"""
+#include <stdint.h>
+#include <limits.h>
+#include <stddef.h>
+#include <assert.h>
+typedef struct subpicture_region_t {
+    struct { unsigned i_visible_width, i_visible_height; } fmt;
+    int i_x, i_y;
+    struct subpicture_region_t *p_next;
+} subpicture_region_t;
+""" + vlc.SUBTITLE_GROUP_HELPER + r"""
+int main(void) {
+    subpicture_region_t b = {{100, 20}, 80, 770, NULL};
+    subpicture_region_t a = {{100, 30}, 10, 720, &b};
+    SegmentPlaceSubtitleGroup(&a, 1000, 86);
+    assert(a.i_y == 825 && b.i_y == 875 && a.i_x == 10 && b.i_x == 80);
+    SegmentPlaceSubtitleGroup(&a, 1000, 86);
+    assert(a.i_y == 825 && b.i_y == 875);
+    SegmentPlaceSubtitleGroup(&a, 1000, 6);
+    assert(a.i_y == 25 && b.i_y == 75);
+    SegmentPlaceSubtitleGroup(&a, 100, 94); // tall composition: preserve
+    assert(a.i_y == 25 && b.i_y == 75);
+    SegmentPlaceSubtitleGroup(&a, 1000, -1); // disabled
+    assert(a.i_y == 25 && b.i_y == 75);
+    b.i_y = 30; b.fmt.i_visible_height = 180;
+    a.i_y = 10;
+    SegmentPlaceSubtitleGroup(&a, 1000, 94);
+    assert(a.i_y == 800 && b.i_y == 820);
+    SegmentPlaceSubtitleGroup(&a, 1000, 6);
+    assert(a.i_y == 0 && b.i_y == 20);
+    SegmentPlaceSubtitleGroup(NULL, 1000, 86);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            c = Path(temp) / "layout.c"
+            executable = Path(temp) / "layout"
+            c.write_text(source)
+            subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(executable)], check=True)
+            subprocess.run([str(executable)], check=True)
+
+    def test_select_device_slice_not_simulator(self):
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / vlc.FRAMEWORK
+            write_bundle(bundle, [SIM, DEVICE])
+            self.assertEqual(vlc.device_binary(bundle), bundle / "ios-arm64/MobileVLCKit.framework/MobileVLCKit")
+
+    def test_reject_missing_device_slice(self):
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / vlc.FRAMEWORK
+            write_bundle(bundle, [SIM])
+            with self.assertRaisesRegex(vlc.BuildError, "device slice"):
+                vlc.device_binary(bundle)
+
+    def test_require_dynamic_arm64_binary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / vlc.FRAMEWORK
+            write_bundle(bundle, [DEVICE])
+            with patch.object(vlc, "run", side_effect=[None, "ARM64 DYLIB"]) as run:
+                self.assertEqual(vlc.verify_framework(bundle), {"device": vlc.sha256(vlc.device_binary(bundle))})
+                self.assertEqual(run.call_args_list[0].args[:4], ("xcrun", "lipo", "-verify_arch", "arm64"))
+            with patch.object(vlc, "run", side_effect=[None, "ARM64 EXECUTE"]):
+                with self.assertRaisesRegex(vlc.BuildError, "dynamic framework"):
+                    vlc.verify_framework(bundle)
+
+    def test_cache_requires_exact_recipe_and_verified_hash(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(vlc, "VENDOR", Path(temp)):
+            vendor = Path(temp)
+            identity = {"recipe": "current"}
+            manifest = {"identity": identity, "components": list(vlc.CODEC_SYMBOLS), "binaries": {"device": "abc"}}
+            (vendor / "COPYING").write_text("license")
+            (vendor / vlc.MANIFEST).write_text(json.dumps(manifest))
+            with patch.object(vlc, "verify_framework", return_value={"device": "abc"}):
+                self.assertTrue(vlc.validate_cached(identity))
+                self.assertFalse(vlc.validate_cached({"recipe": "old"}))
+            with patch.object(vlc, "verify_framework", return_value={"device": "changed"}):
+                self.assertFalse(vlc.validate_cached(identity))
+            with patch.object(vlc, "verify_framework", side_effect=vlc.BuildError("invalid")):
+                self.assertFalse(vlc.validate_cached(identity))
+
+    def test_build_config_uses_local_pod_and_verification(self):
+        root = vlc.ROOT
+        pod = (root / "Podfile").read_text()
+        self.assertIn(":path => 'Vendor/MobileVLCKit'", pod)
+        self.assertNotIn("pod 'MobileVLCKit', '3.7.5'", pod)
+        spec = (root / "Vendor/MobileVLCKit/MobileVLCKit.podspec").read_text()
+        self.assertIn(vlc.VLCKIT_COMMIT, spec)
+        self.assertIn(vlc.FRAMEWORK, spec)
+        workflow = (root / ".github/workflows/build-ipa.yml").read_text()
+        self.assertLess(workflow.index("Scripts/build_vlckit.py 2>&1"), workflow.index("pod install |"))
+        self.assertIn("actions/cache/restore@v4", workflow)
+        self.assertIn("actions/cache/save@v4", workflow)
+        self.assertIn('verify_decoder_binary(frameworks / "MobileVLCKit.framework/MobileVLCKit")',
+                      (root / "Scripts/build_signed_ipa.py").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

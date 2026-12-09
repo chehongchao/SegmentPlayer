@@ -100,6 +100,7 @@ struct ConfigBackup: Equatable {
         guard config.collections.allSatisfy({ !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
               (0.25...3).contains(config.settings.playbackSpeed), (12...48).contains(config.settings.subtitleSize),
               (1...120).contains(config.settings.seekInterval),
+              config.settings.subtitleVerticalPosition.map({ SubtitlePlacement.range.contains($0) }) ?? true,
               config.settings.controlHideSeconds.map({ (2...15).contains($0) }) ?? true,
               config.settings.networkCacheSeconds.map({ (1...30).contains($0) }) ?? true else { throw AppFailure("备份中的收藏夹或播放器设置无效。") }
         func validRemote(_ reference: MediaReference) -> Bool {
@@ -126,7 +127,7 @@ struct ConfigBackup: Equatable {
                 throw AppFailure("备份中的视频或精选数据无效：\(video.reference.name)")
             }
             for track in video.subtitles {
-                guard track.offset.isFinite, abs(track.offset) <= 60, (0...1).contains(track.style.verticalPosition), (12...48).contains(track.style.size),
+                guard track.offset.isFinite, abs(track.offset) <= 60, (track.style.verticalPosition.map { (0...1).contains($0) } ?? true), (12...48).contains(track.style.size),
                       track.cues.allSatisfy({ $0.start.isFinite && $0.end.isFinite && $0.start >= 0 && $0.end > $0.start }) else {
                     throw AppFailure("备份中的字幕数据无效：\(track.name)")
                 }

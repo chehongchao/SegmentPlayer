@@ -9,6 +9,7 @@ on:
       - 'SegmentPlayer.xcodeproj/**'
       - 'Scripts/**'
       - 'Tests/**'
+      - 'Vendor/**'
       - 'Podfile'
       - 'Podfile.lock'
       - '.github/workflows/build-ipa.yml'
@@ -19,9 +20,9 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 240
     env:
-      VERSION: '2.3.0'
+      VERSION: '2.3.2'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,10 +38,40 @@ jobs:
           set -euo pipefail
           bash Tests/run.sh
           python3 -B Tests/test_signing.py
-      - name: Install pinned VLC dependency
+          python3 -B Tests/test_sync_git.py
+          python3 -B Tests/test_vlckit_build.py
+      - name: Identify VLC build toolchain
+        id: vlc-toolchain
         run: |
           set -euo pipefail
-          pod install --repo-update | tee "$RUNNER_TEMP/pod-install.log"
+          fingerprint=$( { xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version; sw_vers -buildVersion; } | shasum -a 256 | cut -d ' ' -f 1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Restore custom VLC framework cache
+        id: vlc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            Vendor/MobileVLCKit/MobileVLCKit.xcframework
+            Vendor/MobileVLCKit/COPYING
+            Vendor/MobileVLCKit/build-manifest.json
+          key: vlckit-${{ runner.os }}-${{ runner.arch }}-${{ steps.vlc-toolchain.outputs.fingerprint }}-${{ hashFiles('Scripts/build_vlckit.py', 'Vendor/MobileVLCKit/MobileVLCKit.podspec') }}
+      - name: Build or validate TrueHD-enabled MobileVLCKit
+        run: |
+          set -euo pipefail
+          python3 -B Scripts/build_vlckit.py 2>&1 | tee "$RUNNER_TEMP/vlckit-build.log"
+      - name: Save verified VLC framework cache
+        if: steps.vlc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            Vendor/MobileVLCKit/MobileVLCKit.xcframework
+            Vendor/MobileVLCKit/COPYING
+            Vendor/MobileVLCKit/build-manifest.json
+          key: ${{ steps.vlc-cache.outputs.cache-primary-key }}
+      - name: Install local VLC dependency
+        run: |
+          set -euo pipefail
+          pod install | tee "$RUNNER_TEMP/pod-install.log"
       - name: Resolve Swift packages
         run: |
           set -euo pipefail
@@ -69,6 +100,7 @@ jobs:
           name: SegmentPlayer-build-logs
           archive: true
           path: |
+            ${{ runner.temp }}/vlckit-build.log
             ${{ runner.temp }}/pod-install.log
             ${{ runner.temp }}/packages.log
             ${{ runner.temp }}/xcodebuild.log

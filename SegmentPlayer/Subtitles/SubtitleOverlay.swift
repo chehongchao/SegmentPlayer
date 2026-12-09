@@ -16,22 +16,52 @@ struct SubtitleOverlay: View {
     let engine: VLCPlayerEngine
     let videoRect: CGRect
     var body: some View {
-        // Stable UUIDs retain each track's own color and position even during gaps in other tracks.
-        ForEach(subtitles.tracks.filter(\.enabled)) { track in
-            let text = subtitles.text(for: track, at: engine.position)
-            if !text.isEmpty {
-                Text(text)
-                    .font(.system(size: CGFloat(max(12, min(48, track.style.size))), weight: .semibold))
-                    .foregroundStyle(track.style.color.swiftUIColor)
-                    .multilineTextAlignment(.center)
-                    .shadow(color: .black, radius: 2, x: 1, y: 1)
-                    .shadow(color: .black, radius: 2, x: -1, y: -1)
-                    .padding(.horizontal, 6).padding(.vertical, 3)
-                    .background(track.style.background ? Color.black.opacity(0.65) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
-                    .frame(maxWidth: max(1, videoRect.width - 20))
-                    .position(x: videoRect.midX, y: videoRect.minY + videoRect.height * CGFloat(min(0.94, max(0.06, track.style.verticalPosition))))
+        let tracks = subtitles.tracks.filter(\.enabled)
+        if !tracks.isEmpty, videoRect.width > 0, videoRect.height > 0 {
+            SubtitleTextLayout(global: subtitles.globalPosition, embedded: subtitles.embeddedID >= 0,
+                               overrides: tracks.map { $0.style.verticalPosition }) {
+                ForEach(tracks) { track in
+                    let text = subtitles.text(for: track, at: engine.position)
+                    // Reserve a line during cue gaps so the upper track does not
+                    // immediately jump into the lower track's reserved position.
+                    Text(text.isEmpty ? " " : text)
+                        .font(.system(size: CGFloat(max(12, min(48, track.style.size))), weight: .semibold))
+                        .foregroundStyle(track.style.color.swiftUIColor)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .shadow(color: .black, radius: 2, x: 1, y: 1)
+                        .shadow(color: .black, radius: 2, x: -1, y: -1)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(track.style.background ? Color.black.opacity(0.65) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                        .opacity(text.isEmpty ? 0 : 1)
+                        .accessibilityHidden(text.isEmpty)
+                }
             }
+            .frame(width: videoRect.width, height: videoRect.height)
+            .clipped()
+            .position(x: videoRect.midX, y: videoRect.midY)
+            .allowsHitTesting(false)
         }
-        .allowsHitTesting(false)
+    }
+}
+
+private struct SubtitleTextLayout: Layout {
+    let global: Double
+    let embedded: Bool
+    let overrides: [Double?]
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let textProposal = ProposedViewSize(width: max(1, bounds.width - 20), height: nil)
+        let sizes = subviews.map { $0.sizeThatFits(textProposal) }
+        let centers = SubtitlePlacement.centers(height: Double(bounds.height), heights: sizes.map { Double($0.height) },
+                                                overrides: overrides, global: global, embedded: embedded)
+        for (index, subview) in subviews.enumerated() where index < centers.count {
+            subview.place(at: CGPoint(x: bounds.midX, y: bounds.minY + CGFloat(centers[index])),
+                          anchor: .center, proposal: textProposal)
+        }
     }
 }

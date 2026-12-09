@@ -14,3 +14,8 @@ SegmentPlayer.xcworkspace/
 *.mobileprovision
 *.keychain-db
 __pycache__/
+
+# Generated, verified MobileVLCKit binary and build metadata.
+/Vendor/MobileVLCKit/MobileVLCKit.xcframework/
+/Vendor/MobileVLCKit/COPYING
+/Vendor/MobileVLCKit/build-manifest.json

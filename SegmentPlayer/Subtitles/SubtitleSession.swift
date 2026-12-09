@@ -32,6 +32,13 @@ final class SubtitleSession {
         autoLoaded = record.subtitleAutoLoaded
         indexes = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, CueIndex($0.cues)) })
     }
+    var globalPosition: Double { store.config.settings.subtitlePosition }
+    func position(for track: SubtitleTrack) -> Double {
+        let enabled = tracks.filter(\.enabled)
+        return SubtitlePlacement.normalized(track.style.verticalPosition ?? SubtitlePlacement.nominal(
+            global: globalPosition, index: enabled.firstIndex(where: { $0.id == track.id }) ?? 0,
+            count: max(1, enabled.count), embedded: embeddedID >= 0))
+    }
     var enabledCount: Int { tracks.filter(\.enabled).count + (embeddedID >= 0 ? 1 : 0) }
     var hasVisibleTracks: Bool { enabledCount > 0 }
     var remoteDirectory: DirectoryLocation? {
@@ -136,7 +143,6 @@ final class SubtitleSession {
         track.style.size = store.config.settings.subtitleSize
         let second = tracks.contains(where: \.enabled) || embeddedID >= 0
         track.style.color = second ? .yellow : .white
-        track.style.verticalPosition = second ? 0.9 : 0.78
         track.enabled = enabledCount < 2
         indexes[track.id] = CueIndex(track.cues)
         tracks.append(track)

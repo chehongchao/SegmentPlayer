@@ -80,6 +80,7 @@ final class PlaybackSession: Identifiable {
             request.speed = segment.speed
             pendingStarted = Date()
         }
+        request.subtitlePosition = preferences.subtitlePosition
         engine.open(request, audioID: record.audioTrackID, subtitleID: subtitles.embeddedID, subtitleDelay: subtitles.embeddedDelay)
     }
     func tick() {
@@ -170,6 +171,7 @@ final class PlaybackSession: Identifiable {
         next.resumeAt = position
         next.speed = engine.speed
         next.aspect = engine.aspect
+        next.subtitlePosition = preferences.subtitlePosition
         let audio = record.audioTrackID ?? engine.audioID
         engine.open(next, audioID: audio, subtitleID: subtitles.embeddedID, subtitleDelay: subtitles.embeddedDelay)
     }

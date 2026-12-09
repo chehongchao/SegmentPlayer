@@ -1,4 +1,4 @@
-# SegmentPlayer · v2.3.0
+# SegmentPlayer · v2.3.2
 
 面向 iPhone / iPad 的个人媒体播放器，通过 SMB 连接 Windows 电脑。最低系统 iOS 17.0，使用 SwiftUI、Observation 和 MobileVLCKit；构建使用 GitHub Actions。包含 SMB 资源浏览、视频播放、图片浏览、字幕、跨视频精选队列及完整配置备份。
 
@@ -44,9 +44,9 @@
 
 ## 播放和字幕操作
 
-- 单击视频空白区域切换控制栏；左右区域双击快进/快退（不依赖控制栏状态）。水平拖动时预览时间，松手定位；左、右半边上下拖动分别调整屏幕亮度和音量。手势反馈使用独立 HUD，不唤出控制栏，松手后自动消失。控制栏显示时，竖屏及支持状态栏的布局显示系统时间、电量；iPhone 紧凑横屏在顶部显示真实时间与电量。视频和字幕使用独立的全屏坐标，顶部与底部控件遵循安全区域。
+- 单击视频空白区域切换控制栏；左右区域双击快进/快退（不依赖控制栏状态）。水平拖动时预览时间，松手定位；左、右半边上下拖动分别调整屏幕亮度和音量。亮度和音量反馈使用顶部居中的横向 HUD（明确显示百分比），避开常用的左右侧手指滑动区域、不唤出控制栏，松手后自动消失。沉浸播放请求系统自动隐藏底部 Home Indicator；触发系统手势时仍可能短暂出现。控制栏显示时，竖屏及支持状态栏的布局显示系统时间、电量；iPhone 紧凑横屏在顶部显示真实时间与电量。视频和字幕使用独立的全屏坐标，顶部与底部控件遵循安全区域。
 - 底部工具栏包含播放/暂停、倍速、字幕、A-B、收藏、精选列表和方向切换。中央播放/暂停也可在缓冲时使用；加载提示不遮挡按钮。更多菜单包含将当前画面设为封面、音轨、画面比例及方向选项。
-- 字幕面板显示已导入字幕、自动匹配文件、手动导入及内嵌轨道。最多启用两条；选择字幕的调整按钮进入颜色、字号、垂直位置、背景及延迟设置。延迟正数表示后移，负数表示提前。
+- 字幕面板显示已导入字幕、自动匹配文件、手动导入及内嵌轨道。最多启用两条；选择字幕的调整按钮进入颜色、字号、垂直位置、背景及延迟设置。延迟正数表示后移，负数表示提前。设置 → 字幕 → 全局字幕垂直位置默认 86%，范围 6%–94%，按视频画面顶部向下计算，可预览、拖动调整或一键统一应用到全部已有外挂字幕（清除单条位置微调，不改变其他字幕样式）；新外挂字幕自动跟随全局值，已有单独位置在主动统一前保留。两条自动外挂字幕按实际文本高度上下排列，单条字幕仍可单独微调或恢复跟随全局。内嵌字幕在下一次打开视频时应用相同百分比，VLC 对普通文本和 PGS 渲染区域按组平移并限制在画面内；跨越半屏的大型特效组合保留原布局。外挂与内嵌同时显示时，自动外挂位于内嵌字幕基准上方，复杂图形字幕不保证完全不重叠。全局设置及独立位置随完整 JSON 和 iCloud 备份恢复。
 - A-B 菜单可在播放时标记 A 和 B。编辑面板允许取当前时间或输入秒数/`HH:MM:SS.mmm`；区间至少 0.2 秒，并需在视频长度内。可预览无限循环、仅应用区间或收藏。进度条上用蓝色标记区间；跳出区间会停止循环。
 - 精选页面选择全部片段、未分类或指定收藏夹。点击单个片段无限循环；顶部「播放」依显示顺序播放当前筛选结果一次，「播放方式」可选择顺序循环或随机循环。搜索和排序决定新建队列的范围及初始顺序。
 - 收藏夹管理位于精选页右上角菜单；选中收藏夹后可重命名、删除。删除收藏夹会将其片段移至未分类。向左滑动或长按片段可编辑、删除，长按菜单可移动到收藏夹。自定义顺序模式且没有搜索词时，点「编辑」拖动排序。
@@ -87,7 +87,8 @@ SegmentPlayer/
 SegmentPlayer.xcodeproj/
 Podfile
 Tests/
-Scripts/        本地 Git 同步、IPA 自动构建及签名
+Scripts/        本地 Git 同步、VLC 内核编译、IPA 自动构建及签名
+Vendor/         本地 MobileVLCKit CocoaPod 定义
 .github/workflows/build-ipa.yml
 ```
 
@@ -108,7 +109,7 @@ Scripts/        本地 Git 同步、IPA 自动构建及签名
 也支持直接指定路径、跳过确认的命令行用法：
 
 ```bash
-python Scripts/sync_git.py "SegmentPlayer-v2.3.0-with-git-sync.zip" --repo "本地仓库目录" --yes
+python Scripts/sync_git.py "SegmentPlayer-v2.3.2.zip" --repo "本地仓库目录" --yes
 ```
 
 脚本仅接受 `chehongchao/SegmentPlayer` 仓库，拒绝低版本覆盖、未提交的本地更改、错误仓库或非快进拉取；不会强制推送、重置分支或自动丢弃本地资料。证书、描述文件、私钥及构建产物不应放进源码 ZIP。若提交成功但推送失败，可在处理认证或网络问题后再次选择同一 ZIP。
@@ -131,11 +132,17 @@ python Scripts/sync_git.py "SegmentPlayer-v2.3.0-with-git-sync.zip" --repo "本�
 
 签名脚本还读取描述文件的 iCloud Documents 授权（服务和容器标识），优先使用与 Bundle ID 对应的具体容器；若只有一个共同授权的具体容器，也可使用它。没有明确授权时不生成 iCloud entitlements，构建普通 IPA，保留手动备份；有授权时在临时目录生成应用专用 entitlements 和容器设置，导出后验证实际签名权限与配置一致。不需要新增 GitHub Secrets。
 
-工作流执行核心测试，使用 CocoaPods 获取固定版本 MobileVLCKit 3.7.5，使用 Swift Package Manager 获取 AMSMB2 4.0.3；Xcode 在 Archive 阶段嵌入并签名动态框架及应用，再通过 `xcodebuild -exportArchive` 导出签名 IPA。导出后检查 Bundle ID、版本、描述文件、签名证书、应用权限、ARM64 架构和运行时框架依赖，使用 `actions/upload-artifact@v7` 的 `archive: false` 直接上传单个 IPA。GitHub Actions 提供产物 SHA256 摘要，无需独立校验文件。证书和临时钥匙串在任务结束时清理，不提交到源码、不上传为独立产物。
+工作流执行核心测试，从 VideoLAN 固定提交 `a213fd113c5c014556b40765966e77d439f0ddf9` 自行编译 MobileVLCKit 3.7.5，通过 CocoaPods 接入本地 XCFramework，使用 Swift Package Manager 获取 AMSMB2 4.0.3；Xcode 在 Archive 阶段嵌入并签名动态框架及应用，再通过 `xcodebuild -exportArchive` 导出签名 IPA。导出后检查 Bundle ID、版本、描述文件、签名证书、应用权限、ARM64 架构和运行时框架依赖，使用 `actions/upload-artifact@v7` 的 `archive: false` 直接上传单个 IPA。GitHub Actions 提供产物 SHA256 摘要，无需独立校验文件。证书和临时钥匙串在任务结束时清理，不提交到源码、不上传为独立产物。
 
-构建成功后，在 Actions 的 Artifacts 区域直接下载 `SegmentPlayer-2.3.0-signed.ipa`，无需解压，使用爱思助手导入 IPA 安装到描述文件授权的设备，无需再次签名。成功构建的 IPA 保留 14 天，失败时诊断日志仍以单独的 ZIP 产物保存。签名 IPA 内含描述文件（可能包含设备 UDID），仅向受信任的人开放构建产物的访问权限。
+构建成功后，在 Actions 的 Artifacts 区域直接下载 `SegmentPlayer-2.3.2-signed.ipa`，无需解压，使用爱思助手导入 IPA 安装到描述文件授权的设备，无需再次签名。成功构建的 IPA 保留 14 天，失败时诊断日志仍以单独的 ZIP 产物保存。签名 IPA 内含描述文件（可能包含设备 UDID），仅向受信任的人开放构建产物的访问权限。
 
-证书或描述文件到期时更新上述 Secrets，再手动运行工作流。macOS 本地开发可执行 `pod install` 后打开 `SegmentPlayer.xcworkspace`，使用 Debug 配置。
+### VLC 内核构建
+
+`Scripts/build_vlckit.py` 获取固定 VLCKit 提交及其对应的 VLC `6de05adcbaf2e8b85fe86aad4169393098628119`，应用上游全部补丁后修正 `contrib/src/ffmpeg/rules.mak` 中的 MLP 解码器、解复用器和 parser 排除项，并启用 TrueHD 解码器。使用上游构建脚本构建 iOS arm64 真机动态 XCFramework（不编译本项目用不到的模拟器切片），最低 iOS 17.0；继续使用同一个 VLC 播放内核及 PCM 双声道输出策略。编译后的 FFmpeg 静态库检查 `ff_truehd_decoder`、`ff_mlp_decoder`、`ff_mlp_parser` 定义，最终动态框架和导出的 IPA 检查是否包含解码器实现。同一构建脚本为 VLC SPU 增加按百分比整体移动内嵌字幕渲染区域的媒体选项 `segment-subtitle-position`；构建和 IPA 校验同时检查该选项是否编入框架。检查不通过则构建失败，不下载官方预编译版本作为替代。实际解码、声音输出及 PGS 排版效果仍需设备测试。
+
+Actions 缓存已经验证的 XCFramework（按 Xcode/SDK、主机架构和构建脚本内容区分）。首次编译及内核配置变化时需要重新编译；普通业务代码变化可复用缓存。构建日志 `vlckit-build.log` 随失败任务的其他日志保存。源码 ZIP 不包含生成的二进制框架。
+
+macOS 本地开发：安装 Xcode 和 Homebrew 编译工具（`brew install autoconf automake libtool pkgconf cmake meson ninja nasm gettext ragel`），执行 `python3 Scripts/build_vlckit.py`、`pod install`，再打开 `SegmentPlayer.xcworkspace` 使用 Debug 配置连接真机。证书或描述文件到期时更新原有 Secrets 并重新运行工作流。
 
 ## 测试
 
@@ -145,12 +152,12 @@ python Scripts/sync_git.py "SegmentPlayer-v2.3.0-with-git-sync.zip" --repo "本�
 bash Tests/run.sh
 ```
 
-测试覆盖时间格式、字幕解析及重叠字幕索引、同名字幕匹配、SMB 路径和资源身份、文件类型及排序、片段命名、AB 区间验证、循环 seek 状态、EOF 处理、全局收藏排序与分类、片段编号与编辑、有限循环次数、跨视频队列顺序/随机/循环调度、完整配置 JSON 读写、无效配置拒绝、包含密码的原子快照、连接合并及完整恢复、图片浏览顺序、边界导航、相邻预加载范围、缩略图缓存标识、GIF 帧调度及图片偏好备份，以及播放状态校正、暂停意图、观看时长、保序观看筛选与最近观看标记、封面缓存键、后台配置写入顺序、网络输入速率统计、音轨切换确认及 iCloud 备份决策（首次恢复、空配置保护、时间比较、连接备份修复和冲突处理）。
+测试覆盖时间格式、字幕解析及重叠字幕索引、同名字幕匹配、SMB 路径和资源身份、文件类型及排序、片段命名、AB 区间验证、循环 seek 状态、EOF 处理、全局收藏排序与分类、片段编号与编辑、有限循环次数、跨视频队列顺序/随机/循环调度、完整配置 JSON 读写、无效配置拒绝、包含密码的原子快照、连接合并及完整恢复、图片浏览顺序、边界导航、相邻预加载范围、缩略图缓存标识、GIF 帧调度及图片偏好备份，以及播放状态校正、暂停意图、观看时长、保序观看筛选与最近观看标记、封面缓存键、后台配置写入顺序、网络输入速率统计、音轨切换确认及 iCloud 备份决策（首次恢复、空配置保护、时间比较、连接备份修复和冲突处理），以及全局字幕位置、双轨测量排版、单条位置调整及备份恢复。
 
-签名授权检测及 IPA 签名检查逻辑的离线测试：`python3 -B Tests/test_signing.py`。本地源码同步的离线集成测试：`python3 -B Tests/test_sync_git.py`（仅使用临时本地 Git 仓库）。
+签名授权检测及 IPA 签名检查逻辑的离线测试：`python3 -B Tests/test_signing.py`。VLC 补丁、内嵌字幕组平移 C 语言测试及产物校验逻辑的离线测试：`python3 -B Tests/test_vlckit_build.py`。本地源码同步的离线集成测试：`python3 -B Tests/test_sync_git.py`（仅使用临时本地 Git 仓库）。
 
 SwiftUI/UIKit、ImageIO 实际解码与动画、MobileVLCKit 解码及封面提取、SMB 网络连接、签名安装、实际 iCloud 容器访问和同步及真实手势行为仍需在 iOS 设备环境验证。
 
 ## 依赖与许可证
 
-项目自有代码使用 MIT 许可证，见 `LICENSE`。第三方依赖遵循各自许可证，见 `THIRD_PARTY_NOTICES.md`。本项目不包含预编译第三方框架，构建时按固定版本下载。
+项目自有代码使用 MIT 许可证，见 `LICENSE`。第三方依赖遵循各自许可证，见 `THIRD_PARTY_NOTICES.md`。本项目不包含预编译第三方框架；构建时获取固定源码、自行编译 VLC 内核，并解析其他固定版本依赖。

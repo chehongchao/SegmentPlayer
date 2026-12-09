@@ -682,4 +682,43 @@ selection.begin(2, userInitiated: true)
 let fourthAudio = selection.command(available: [1, 2], at: 30)!
 selection.didExecute(fourthAudio, current: 2, at: 30.1)
 check(selection.result?.confirmed == true && selection.result?.request.id == 2, "audio already selected confirms immediately")
+// Global subtitle placement, measured dual-track spacing and portable persistence.
+check(Preferences().subtitlePosition == 0.86 && SubtitleStyle().verticalPosition == nil, "global subtitle default is 86 percent and new tracks follow it")
+check(SubtitlePlacement.normalized(.nan) == 0.86 && SubtitlePlacement.normalized(-1) == 0.06 && SubtitlePlacement.normalized(2) == 0.94, "subtitle position clamps and handles nonfinite input")
+check(SubtitlePlacement.percent(0.86) == 86 && SubtitlePlacement.percent(0.735) == 74, "native option uses rounded whole percent")
+let single = SubtitlePlacement.centers(height: 300, heights: [28], overrides: [nil], global: 0.86, embedded: false)
+check(single.count == 1 && abs(single[0] - 258) < 0.001, "single subtitle anchored at global center")
+let pair = SubtitlePlacement.centers(height: 300, heights: [48, 36], overrides: [nil, nil], global: 0.86, embedded: false)
+check(pair.count == 2 && abs(pair[1] - 258) < 0.001 && pair[0] + 24 + SubtitlePlacement.gap <= pair[1] - 18, "dual subtitles use actual heights and do not overlap")
+let nearTop = SubtitlePlacement.centers(height: 150, heights: [40, 60], overrides: [nil, nil], global: 0.06, embedded: false)
+check(nearTop[0] - 20 >= 0 && nearTop[1] + 30 <= 150 && nearTop[0] + 20 + SubtitlePlacement.gap <= nearTop[1] - 30, "dual subtitles clamp group near upper edge")
+let nearBottom = SubtitlePlacement.centers(height: 150, heights: [40, 60], overrides: [nil, nil], global: 0.94, embedded: false)
+check(nearBottom[1] + 30 <= 150 && nearBottom[0] - 20 >= 0, "dual subtitles clamp group near bottom edge")
+let manualCenter = SubtitlePlacement.centers(height: 300, heights: [28], overrides: [0.4], global: 0.86, embedded: false)
+check(manualCenter == [120], "individual subtitle position overrides global")
+let companion = SubtitlePlacement.centers(height: 300, heights: [28], overrides: [nil], global: 0.86, embedded: true)
+check(companion.count == 1 && companion[0] < single[0], "external companion leaves room above embedded subtitle")
+var globalConfig = nextConfig
+globalConfig.updateVideo(differentID) { $0.subtitles = [styled] }
+globalConfig.segmentOrder = globalConfig.favorites().map(\.id)
+let previous = globalConfig
+globalConfig.applySubtitlePosition(0.73)
+check(globalConfig.settings.subtitlePosition == 0.73 && globalConfig.videos.flatMap(\.subtitles).allSatisfy { $0.style.verticalPosition == nil }, "global apply clears vertical overrides in every record")
+var expected = previous
+expected.settings.subtitleVerticalPosition = 0.73
+for i in expected.videos.indices {
+    for j in expected.videos[i].subtitles.indices { expected.videos[i].subtitles[j].style.verticalPosition = nil }
+}
+check(globalConfig == expected, "global apply leaves all other styles and business data intact")
+check(try! fullRoundTrip(globalConfig) == globalConfig.portableCopy(), "full portable and iCloud backup preserves global subtitle position")
+var sameValue = globalConfig
+sameValue.updateVideo(id) { $0.subtitles[0].style.verticalPosition = 0.5 }
+sameValue.applySubtitlePosition(0.73)
+check(sameValue == globalConfig, "applying unchanged global value still resets manual override")
+var invalidPosition = globalConfig
+invalidPosition.settings.subtitleVerticalPosition = 0.99
+check((try? ConfigBackup.decode(externalFullBackup(invalidPosition))) == nil, "out-of-range global position backup rejected")
+let oldPrefs = try JSONEncoder().encode(Preferences())
+let decodedPrefs = try JSONDecoder().decode(Preferences.self, from: oldPrefs)
+check(decodedPrefs.subtitlePosition == 0.86, "missing global position in saved data uses 86 percent")
 print("All core tests passed.")

@@ -40,8 +40,8 @@ struct GestureFeedback: Equatable {
     var icon: String
     var text: String
     var level: Double? = nil
-    var placement: Placement = .center
-    enum Placement { case center, brightness, volume }
+    var kind: Kind = .general
+    enum Kind { case general, brightness, volume }
 }
 
 /// UIKit owns only the video-plane hit area. SwiftUI chrome is a sibling above it,
@@ -132,11 +132,11 @@ struct PlayerGestureLayer: UIViewRepresentable {
                 } else if gesture.location(in: view).x - delta.x < size.width / 2 {
                     let initial = Double(screen.brightness)
                     drag = .brightness(initial)
-                    parent.onFeedback(GestureFeedback(icon: "sun.max", text: "\(Int(initial * 100))%", level: initial, placement: .brightness))
+                    parent.onFeedback(GestureFeedback(icon: "sun.max", text: "\(Int(initial * 100))%", level: initial, kind: .brightness))
                 } else {
                     let initial = parent.volume.value
                     drag = .volume(initial)
-                    parent.onFeedback(GestureFeedback(icon: "speaker.wave.2", text: "\(Int(initial * 100))%", level: initial, placement: .volume))
+                    parent.onFeedback(GestureFeedback(icon: "speaker.wave.2", text: "\(Int(initial * 100))%", level: initial, kind: .volume))
                 }
             case .changed:
                 guard let drag else { return }
@@ -150,11 +150,11 @@ struct PlayerGestureLayer: UIViewRepresentable {
                 case .brightness(let initial):
                     let next = min(1, max(0.03, initial - Double(delta.y / max(100, size.height)) * 1.6))
                     screen.brightness = CGFloat(next)
-                    parent.onFeedback(GestureFeedback(icon: "sun.max", text: "\(Int(next * 100))%", level: next, placement: .brightness))
+                    parent.onFeedback(GestureFeedback(icon: "sun.max", text: "\(Int(next * 100))%", level: next, kind: .brightness))
                 case .volume(let initial):
                     let next = min(1, max(0, initial - Double(delta.y / max(100, size.height)) * 1.6))
                     parent.volume.set(next)
-                    parent.onFeedback(GestureFeedback(icon: next == 0 ? "speaker.slash" : "speaker.wave.2", text: "\(Int(next * 100))%", level: next, placement: .volume))
+                    parent.onFeedback(GestureFeedback(icon: next == 0 ? "speaker.slash" : "speaker.wave.2", text: "\(Int(next * 100))%", level: next, kind: .volume))
                 }
             case .ended, .cancelled, .failed:
                 if gesture.state == .ended, let target { parent.session.seek(to: target) }
