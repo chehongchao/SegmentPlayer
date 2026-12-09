@@ -82,6 +82,23 @@ def patch_build_script(text: str) -> str:
     return text
 
 
+def patch_dolt_for_apple(text: str) -> str:
+    """Keep Apple builds on GNU Libtool, including its Objective-C tags.
+
+    Automake with Libtool 2.6 emits --tag=OBJC. VLC's old Dolt wrapper
+    accepts only C/C++ and forwards the tag to doltcompile as a command.
+    Select the existing non-Dolt branch before autoreconf/configure rather
+    than rewriting generated Makefiles or disabling VideoToolbox.
+    """
+    old = "    [*-apple-darwin*],         [pic_options='-fno-common'],"
+    new = "    [*-apple-darwin*],         [dolt_supported=no],"
+    require(text.count(old) == 1, "Pinned VLC Dolt host selection changed.")
+    require("AS_IF([test x$dolt_supported = xno], [" in text
+            and "falling back to libtool" in text,
+            "Pinned VLC Dolt/Libtool selection changed.")
+    return text.replace(old, new, 1)
+
+
 # Keep this patch alongside the pinned build recipe so a change automatically
 # invalidates both the GitHub cache key and the framework's build manifest.
 SUBTITLE_POSITION_OPTION = "segment-subtitle-position"
@@ -259,6 +276,10 @@ def clone_sources(work: Path):
     patches = sorted((kit / "libvlc/patches").glob("*.patch"))
     require(any(p.name == "0003-Enable-System-DL.patch" for p in patches), "Missing upstream patch series.")
     run("git", "-C", vlc, "am", *patches)
+    # Apply before the upstream bootstrap generates configure and Makefiles.
+    dolt = vlc / "m4/dolt.m4"
+    dolt.write_text(patch_dolt_for_apple(dolt.read_text()))
+    print("Apple builds use GNU Libtool directly (Dolt disabled).", flush=True)
     rules = vlc / "contrib/src/ffmpeg/rules.mak"
     rules.write_text(patch_ffmpeg_rules(rules.read_text()))
     module = vlc / "src/libvlc-module.c"
@@ -267,7 +288,7 @@ def clone_sources(work: Path):
     module.write_text(module_text)
     renderer.write_text(renderer_text)
     run("git", "-C", vlc, "diff", "--", "contrib/src/ffmpeg/rules.mak",
-        "src/libvlc-module.c", "src/video_output/vout_subpictures.c")
+        "src/libvlc-module.c", "src/video_output/vout_subpictures.c", "m4/dolt.m4")
     return kit, vlc
 
 

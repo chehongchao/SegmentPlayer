@@ -1,4 +1,4 @@
-# SegmentPlayer · v2.3.3
+# SegmentPlayer · v2.3.4
 
 面向 iPhone / iPad 的个人媒体播放器，通过 SMB 连接 Windows 电脑。最低系统 iOS 17.0，使用 SwiftUI、Observation 和 MobileVLCKit；构建使用 GitHub Actions。包含 SMB 资源浏览、视频播放、图片浏览、字幕、跨视频精选队列及完整配置备份。
 
@@ -109,7 +109,7 @@ Vendor/         本地 MobileVLCKit CocoaPod 定义
 也支持直接指定路径、跳过确认的命令行用法：
 
 ```bash
-python Scripts/sync_git.py "SegmentPlayer-v2.3.3.zip" --repo "本地仓库目录" --yes
+python Scripts/sync_git.py "SegmentPlayer-v2.3.4.zip" --repo "本地仓库目录" --yes
 ```
 
 脚本仅接受 `chehongchao/SegmentPlayer` 仓库，拒绝低版本覆盖、未提交的本地更改、错误仓库或非快进拉取；不会强制推送、重置分支或自动丢弃本地资料。证书、描述文件、私钥及构建产物不应放进源码 ZIP。若提交成功但推送失败，可在处理认证或网络问题后再次选择同一 ZIP。
@@ -134,13 +134,13 @@ python Scripts/sync_git.py "SegmentPlayer-v2.3.3.zip" --repo "本地仓库目录
 
 工作流执行核心测试，从 VideoLAN 固定提交 `a213fd113c5c014556b40765966e77d439f0ddf9` 自行编译 MobileVLCKit 3.7.5，通过 CocoaPods 接入本地 XCFramework，使用 Swift Package Manager 获取 AMSMB2 4.0.3；Xcode 在 Archive 阶段嵌入并签名动态框架及应用，再通过 `xcodebuild -exportArchive` 导出签名 IPA。导出后检查 Bundle ID、版本、描述文件、签名证书、应用权限、ARM64 架构和运行时框架依赖，使用 `actions/upload-artifact@v7` 的 `archive: false` 直接上传单个 IPA。GitHub Actions 提供产物 SHA256 摘要，无需独立校验文件。证书和临时钥匙串在任务结束时清理，不提交到源码、不上传为独立产物。
 
-构建成功后，在 Actions 的 Artifacts 区域直接下载 `SegmentPlayer-2.3.3-signed.ipa`，无需解压，使用爱思助手导入 IPA 安装到描述文件授权的设备，无需再次签名。成功构建的 IPA 保留 14 天，失败时诊断日志仍以单独的 ZIP 产物保存。签名 IPA 内含描述文件（可能包含设备 UDID），仅向受信任的人开放构建产物的访问权限。
+构建成功后，在 Actions 的 Artifacts 区域直接下载 `SegmentPlayer-2.3.4-signed.ipa`，无需解压，使用爱思助手导入 IPA 安装到描述文件授权的设备，无需再次签名。成功构建的 IPA 保留 14 天，失败时诊断日志仍以单独的 ZIP 产物保存。签名 IPA 内含描述文件（可能包含设备 UDID），仅向受信任的人开放构建产物的访问权限。
 
 ### VLC 内核构建
 
 `Scripts/build_vlckit.py` 获取固定 VLCKit 提交及其对应的 VLC `6de05adcbaf2e8b85fe86aad4169393098628119`，应用上游全部补丁后修正 `contrib/src/ffmpeg/rules.mak` 中的 MLP 解码器、解复用器和 parser 排除项，并启用 TrueHD 解码器。使用上游构建脚本构建 iOS arm64 真机动态 XCFramework（不编译本项目用不到的模拟器切片），最低 iOS 17.0；继续使用同一个 VLC 播放内核及 PCM 双声道输出策略。编译后的 FFmpeg 静态库检查 `ff_truehd_decoder`、`ff_mlp_decoder`、`ff_mlp_parser` 定义，最终动态框架和导出的 IPA 检查是否包含解码器实现。同一构建脚本为 VLC SPU 增加按百分比整体移动内嵌字幕渲染区域的媒体选项 `segment-subtitle-position`；构建和 IPA 校验同时检查该选项是否编入框架。检查不通过则构建失败，不下载官方预编译版本作为替代。实际解码、声音输出及 PGS 排版效果仍需设备测试。
 
-内核构建使用 Homebrew GNU Make 4.4+（`make/libexec/gnubin` 优先于系统 Make）及 Ninja 1.13+，启动时验证 FIFO jobserver，避免嵌套 Make/Meson/Ninja 的旧式管道冲突。GitHub Actions 自动安装所需工具。
+内核构建使用 Homebrew GNU Make 4.4+（`make/libexec/gnubin` 优先于系统 Make）及 Ninja 1.13+，启动时验证 FIFO jobserver，避免嵌套 Make/Meson/Ninja 的旧式管道冲突。GitHub Actions 自动安装所需工具。 Apple 平台的 VLC 配置禁用旧 Dolt 编译加速器，直接使用 GNU Libtool 处理 C/C++ 和 Objective-C 模块；保持 VideoToolbox 硬件解码及并行编译。
 
 Actions 缓存已经验证的 XCFramework（按 Xcode/SDK、主机架构和构建脚本内容区分）。首次编译及内核配置变化时需要重新编译；普通业务代码变化可复用缓存。构建日志 `vlckit-build.log` 随失败任务的其他日志保存。源码 ZIP 不包含生成的二进制框架。
 

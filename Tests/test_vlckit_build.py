@@ -130,6 +130,35 @@ class VLCKitBuildTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(vlc.BuildError):
                 vlc.patch_build_script(text)
 
+    def test_apple_uses_libtool_without_changing_other_hosts(self):
+        original = """AS_CASE([$host],
+    [*-*-linux*|*-*-freebsd*], [pic_options='-fPIC'],
+    [*-apple-darwin*],         [pic_options='-fno-common'],
+    [*mingw*|*nacl*],          [pic_options=''],
+    [*],                       [dolt_supported=no]
+)
+AS_IF([test x$dolt_supported = xno], [
+    AC_MSG_RESULT([no, falling back to libtool])
+], [
+    AC_MSG_RESULT([yes, replacing libtool])
+])
+"""
+        result = vlc.patch_dolt_for_apple(original)
+        self.assertEqual(result, original.replace(
+            "[*-apple-darwin*],         [pic_options='-fno-common']",
+            "[*-apple-darwin*],         [dolt_supported=no]"))
+        self.assertIn("falling back to libtool", result)
+        # The native branch remains enabled for GNU/Linux and FreeBSD.
+        self.assertIn("[*-*-linux*|*-*-freebsd*], [pic_options='-fPIC']", result)
+
+    def test_reject_missing_changed_or_duplicate_dolt_context(self):
+        old = "    [*-apple-darwin*],         [pic_options='-fno-common'],"
+        selection = "AS_IF([test x$dolt_supported = xno], [\n    AC_MSG_RESULT([no, falling back to libtool])\n])"
+        for text in (selection, old, old + "\n" + old + "\n" + selection,
+                     old + "\n" + selection.replace("falling back to libtool", "changed")):
+            with self.subTest(text=text), self.assertRaises(vlc.BuildError):
+                vlc.patch_dolt_for_apple(text)
+
     def test_compiled_decoder_and_parser_symbols(self):
         output = "\n".join("00000000 D _" + name for name in vlc.CODEC_SYMBOLS)
         vlc.verify_codec_symbols(output)
