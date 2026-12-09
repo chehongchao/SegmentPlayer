@@ -20,7 +20,7 @@ RULES = """FFMPEGCONF = --enable-static \\
  --disable-parser=mlp \\
  --disable-debug
 """
-SCRIPT = '''SDK_MIN=9.0
+SCRIPT = r'''SDK_MIN=9.0
 TESTEDHASH="6de05adc"
 case $OPTION in
     f)
@@ -34,6 +34,18 @@ case $OPTION in
         FARCH=$OPTARG
         ;;
 esac
+contrib_bootstrap() {
+    ./bootstrap \
+        --disable-ncurses \
+        --enable-soxr
+}
+configure_target() {
+    ${VLCROOT}/configure \
+        --prefix="${PREFIX}" \
+        --with-contrib="${VLCROOT}/contrib/${OSSTYLE}${PLATFORM_IDENTIFIER}-${HOST_TRIPLET}-${ARCH}" \
+        --disable-qt --disable-skins2 \
+        --enable-libass
+}
 '''
 
 
@@ -129,6 +141,58 @@ class VLCKitBuildTests(unittest.TestCase):
                      SCRIPT.replace("    a)", "    z)")):
             with self.subTest(text=text), self.assertRaises(vlc.BuildError):
                 vlc.patch_build_script(text)
+
+    def test_target_configure_disables_ncurses_not_just_contrib(self):
+        result = vlc.patch_build_script(SCRIPT)
+        before, target = result.split("configure_target() {", 1)
+        self.assertEqual(before.count("--disable-ncurses"), 1)
+        self.assertEqual(target.count("--disable-ncurses"), 1)
+        self.assertIn("--disable-qt --disable-skins2", target)
+        self.assertIn("--enable-libass", target)
+        self.assertIn('PKG_CONFIG_PATH="" PKG_CONFIG_LIBDIR="${VLCROOT}/contrib/', target)
+        self.assertNotIn("PKG_CONFIG_LIBDIR=", before)
+
+    def test_reject_changed_target_configure_context(self):
+        for text in (SCRIPT.replace("${VLCROOT}/configure", "./configure"),
+                     SCRIPT.replace("--disable-qt --disable-skins2", "--disable-qt"),
+                     SCRIPT.replace("--with-contrib=", "--without-contrib=")):
+            with self.subTest(text=text), self.assertRaises(vlc.BuildError):
+                vlc.patch_build_script(text)
+
+    @unittest.skipUnless(shutil.which("pkg-config") and shutil.which("bash"),
+                         "pkg-config and bash required for target isolation test")
+    def test_real_target_pkg_config_isolation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            host = root / "host"
+            target = root / "contrib/iPhoneOS-aarch64-apple-darwin-aarch64/lib/pkgconfig"
+            shared = target.parent.parent / "share/pkgconfig"
+            for path in (host, target, shared):
+                path.mkdir(parents=True)
+            for folder, name in ((host, "segment-host-only"), (target, "segment-target-only"),
+                                 (shared, "segment-target-shared")):
+                (folder / (name + ".pc")).write_text(
+                    f"Name: {name}\nDescription: isolation test\nVersion: 1.0\nLibs: -ltest\n")
+            configure = root / "configure"
+            configure.write_text("""#!/bin/bash
+set -eu
+# Mimic configure.ac prepending the target contrib path.
+export PKG_CONFIG_PATH="${PKG_CONFIG_LIBDIR%%:*}:$PKG_CONFIG_PATH"
+pkg-config --exists segment-target-only segment-target-shared
+if pkg-config --exists segment-host-only; then exit 9; fi
+for arg in "$@"; do
+    if [ "$arg" = "--disable-ncurses" ]; then exit 0; fi
+done
+exit 10
+""")
+            configure.chmod(0o755)
+            env = {**os.environ, "VLCROOT": str(root), "OSSTYLE": "iPhone",
+                   "PLATFORM_IDENTIFIER": "OS", "HOST_TRIPLET": "aarch64-apple-darwin",
+                   "ARCH": "aarch64", "PREFIX": str(root / "install"),
+                   "PKG_CONFIG_PATH": str(host), "PKG_CONFIG_LIBDIR": str(host)}
+            subprocess.run(["pkg-config", "--exists", "segment-host-only"], env=env, check=True)
+            script = vlc.patch_build_script(SCRIPT) + "\nconfigure_target\n"
+            subprocess.run(["bash", "-c", script], env=env, check=True)
 
     def test_apple_uses_libtool_without_changing_other_hosts(self):
         original = """AS_CASE([$host],

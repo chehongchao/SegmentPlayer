@@ -79,7 +79,29 @@ def patch_build_script(text: str) -> str:
     pattern = r"(?m)^(\s*a\)\s*\n\s*BUILD_DEVICE=yes\s*\n\s*BUILD_SIMULATOR=)yes(?=\s*$)"
     text, count = re.subn(pattern, r"\g<1>no", text)
     require(count == 1, "Unexpected upstream -a build option.")
-    return text
+    return patch_target_configure(text)
+
+
+def patch_target_configure(text: str) -> str:
+    """Keep VLC's configure probes on target dependencies, not host Homebrew.
+
+    Upstream disables ncurses in contrib/bootstrap, but not in VLC's own
+    configure. A host ncursesw.pc can therefore enable an unusable module.
+    Scope pkg-config isolation to the VLC configure invocation so native
+    build-tool and contrib configuration still work as upstream intended.
+    """
+    anchor = '    ${VLCROOT}/configure ' + chr(92)
+    contrib = '${VLCROOT}/contrib/${OSSTYLE}${PLATFORM_IDENTIFIER}-${HOST_TRIPLET}-${ARCH}'
+    require(text.count(anchor) == 1 and f'--with-contrib="{contrib}"' in text,
+            "Unexpected upstream VLC configure command.")
+    # PKG_CONFIG_LIBDIR replaces pkg-config's default host search directories.
+    # configure.ac adds the target lib/pkgconfig to PKG_CONFIG_PATH itself.
+    prefix = ('    PKG_CONFIG_PATH="" '
+              f'PKG_CONFIG_LIBDIR="{contrib}/lib/pkgconfig:{contrib}/share/pkgconfig" ' + chr(92))
+    text = text.replace(anchor, prefix + "\n" + anchor, 1)
+    ui = "        --disable-qt --disable-skins2 " + chr(92)
+    require(text.count(ui) == 1, "Unexpected upstream VLC desktop interface options.")
+    return text.replace(ui, ui + "\n        --disable-ncurses " + chr(92), 1)
 
 
 def patch_dolt_for_apple(text: str) -> str:
@@ -266,6 +288,7 @@ def clone_sources(work: Path):
     checkout_pinned(kit, "https://github.com/videolan/vlckit.git", VLCKIT_COMMIT)
     build_script = kit / "buildMobileVLCKit.sh"
     build_script.write_text(patch_build_script(build_script.read_text()))
+    print("VLC configure: target-only pkg-config search; ncurses interface disabled.", flush=True)
     vlc = kit / "libvlc/vlc"
     # Exact source from the official VideoLAN mirrors. Apply the complete
     # VLCKit patch series before our targeted change.
