@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "Vendor/MobileVLCKit"
@@ -270,6 +271,43 @@ def clone_sources(work: Path):
     return kit, vlc
 
 
+def parallel_build_environment(base: dict[str, str], make_bin: Path) -> dict[str, str]:
+    """Use the same modern GNU Make for every nested VLC build."""
+    require((make_bin / "make").is_file(),
+            f"GNU Make not found at {make_bin}; install Homebrew make.")
+    env = base.copy()
+    # Do not inherit a jobserver from a parent process: its file descriptors
+    # may be closed. Start a fresh FIFO jobserver at each top-level make.
+    for key in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "MAKE"):
+        env.pop(key, None)
+    env["MAKEFLAGS"] = "--jobserver-style=fifo"
+    env["PATH"] = os.pathsep.join((str(make_bin), base.get("PATH", "")))
+    # VLCKit rebuilds PATH internally. VLC_PATH is the upstream hook that
+    # keeps the Homebrew gnubin directory ahead of /usr/bin.
+    env["VLC_PATH"] = env["PATH"]
+    return env
+
+
+def require_tool_version(output: str, minimum: tuple[int, int], tool: str):
+    match = re.search(r"(\d+)\.(\d+)", output.splitlines()[0] if output else "")
+    require(match is not None and tuple(map(int, match.groups())) >= minimum,
+            f"{tool} {minimum[0]}.{minimum[1]} or newer required; got {output!r}.")
+
+
+def verify_fifo_jobserver(env: dict[str, str]):
+    """Fail early if the selected make cannot expose a FIFO to child recipes."""
+    version = run("make", "--version", env=env, capture=True)
+    require(version.startswith("GNU Make "), "The VLC build requires GNU Make.")
+    require_tool_version(version, (4, 4), "GNU Make")
+    with tempfile.TemporaryDirectory(prefix="segment-make-") as folder:
+        makefile = Path(folder) / "Makefile"
+        makefile.write_text('all:\n\t@printf "%s\\n" "$$MAKEFLAGS"\n')
+        flags = run("make", "-f", makefile, "-j2", cwd=folder, env=env, capture=True)
+        require("--jobserver-auth=fifo:" in flags,
+                f"GNU Make did not expose a FIFO jobserver: {flags}")
+    print("GNU Make FIFO jobserver verified.", flush=True)
+
+
 def build():
     require(sys.platform == "darwin", "MobileVLCKit must be built on macOS with Xcode.")
     identity = build_identity()
@@ -278,20 +316,20 @@ def build():
         return
     if os.environ.get("GITHUB_ACTIONS") == "true":
         # Only a cache miss or invalid cache needs the compiler toolchain.
-        run("brew", "install", "autoconf", "automake", "libtool", "pkgconf", "cmake",
+        run("brew", "install", "make", "autoconf", "automake", "libtool", "pkgconf", "cmake",
             "meson", "ninja", "nasm", "gettext", "ragel")
+    make_bin = Path(run("brew", "--prefix", "make", capture=True)) / "libexec/gnubin"
+    env = parallel_build_environment(os.environ, make_bin)
+    gettext = Path(run("brew", "--prefix", "gettext", capture=True)) / "bin"
+    env["PATH"] += os.pathsep + str(gettext)
+    env["VLC_PATH"] = env["PATH"]
+    verify_fifo_jobserver(env)
+    require_tool_version(run("ninja", "--version", env=env, capture=True), (1, 13), "Ninja")
     work = ROOT / "build/vlckit-src"
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
     kit, vlc = clone_sources(work)
-    env = os.environ.copy()
-    # Upstream deliberately rebuilds PATH; VLC_PATH is its documented hook.
-    # Include host tools without changing its target SDK or contrib settings.
-    env["VLC_PATH"] = env.get("PATH", "")
-    if shutil.which("brew"):
-        gettext = Path(run("brew", "--prefix", "gettext", capture=True)) / "bin"
-        env["VLC_PATH"] += os.pathsep + str(gettext)
     env["ac_cv_func_pipe2"] = "no"
     env["ac_cv_prog_cc_c23"] = "no"
     env["MAKE_JOBS"] = str(min(os.cpu_count() or 4, 8))

@@ -22,7 +22,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 240
     env:
-      VERSION: '2.3.2'
+      VERSION: '2.3.3'
     steps:
       - uses: actions/checkout@v4
         with:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline regression tests for the pinned VLC build recipe and artifact gate."""
 import json
+import os
 import plistlib
 import shutil
 import subprocess
@@ -51,6 +52,57 @@ SIM = {**DEVICE, "LibraryIdentifier": "ios-arm64-simulator", "SupportedPlatformV
 
 
 class VLCKitBuildTests(unittest.TestCase):
+    def test_parallel_environment_prefers_modern_make_and_clears_parent_jobserver(self):
+        with tempfile.TemporaryDirectory() as temp:
+            make_bin = Path(temp)
+            (make_bin / "make").touch()
+            base = {"PATH": "/usr/bin:/bin", "VLC_PATH": "/old",
+                    "MAKEFLAGS": "--jobserver-fds=3,4 -j", "MFLAGS": "-j",
+                    "GNUMAKEFLAGS": "--jobserver-style=pipe", "MAKELEVEL": "2",
+                    "MAKEOVERRIDES": "test", "MAKE": "/usr/bin/make", "OTHER": "keep"}
+            env = vlc.parallel_build_environment(base, make_bin)
+            self.assertEqual(env["MAKEFLAGS"], "--jobserver-style=fifo")
+            self.assertEqual(env["PATH"], str(make_bin) + os.pathsep + base["PATH"])
+            self.assertEqual(env["VLC_PATH"], env["PATH"])
+            self.assertEqual(env["OTHER"], "keep")
+            self.assertEqual(base["MAKEFLAGS"], "--jobserver-fds=3,4 -j")
+            for key in ("MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "MAKE"):
+                self.assertNotIn(key, env)
+
+    def test_parallel_environment_rejects_missing_make(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(vlc.BuildError, "GNU Make not found"):
+                vlc.parallel_build_environment({}, Path(temp))
+
+    def test_minimum_make_and_ninja_versions(self):
+        vlc.require_tool_version("GNU Make 4.4.1\nBuilt for arm64", (4, 4), "GNU Make")
+        vlc.require_tool_version("1.13.2", (1, 13), "Ninja")
+        for text, minimum in (("GNU Make 3.81", (4, 4)), ("GNU Make 4.3", (4, 4)),
+                              ("1.12.1", (1, 13)), ("", (4, 4))):
+            with self.subTest(text=text), self.assertRaises(vlc.BuildError):
+                vlc.require_tool_version(text, minimum, "tool")
+
+    def test_fifo_preflight_rejects_old_or_pipe_jobserver(self):
+        for outputs in (["GNU Make 3.81"], ["GNU Make 4.4.1", "--jobserver-fds=3,4 -j"]):
+            with self.subTest(outputs=outputs), patch.object(vlc, "run", side_effect=outputs):
+                with self.assertRaises(vlc.BuildError):
+                    vlc.verify_fifo_jobserver({})
+
+    def test_real_fifo_jobserver_when_modern_make_available(self):
+        make = shutil.which("gmake") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make not installed")
+        version = subprocess.check_output([make, "--version"], text=True)
+        try:
+            vlc.require_tool_version(version, (4, 4), "GNU Make")
+        except vlc.BuildError:
+            self.skipTest("GNU Make 4.4+ not installed")
+        with tempfile.TemporaryDirectory() as temp:
+            make_bin = Path(temp)
+            (make_bin / "make").symlink_to(Path(make).resolve())
+            env = vlc.parallel_build_environment(os.environ, make_bin)
+            vlc.verify_fifo_jobserver(env)
+
     def test_reenable_exact_ffmpeg_flags(self):
         result = vlc.patch_ffmpeg_rules(RULES)
         for option in vlc.MLP_OPTIONS:
